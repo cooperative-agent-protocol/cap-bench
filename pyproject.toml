@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cap-bench"
+version = "0.1.0"
+description = "Self-contained, offline reproduction of the CAP paper's fault-injection campaign and contended multi-carrier fleet-size sweep. No LLM, no physics simulator: the real reservation arbiter + a kinematic mock over the real gRPC runtime."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "CAP Authors" }]
+# Public dependencies only. cap.v0 protobuf bindings are provided by cap-sdk /
+# cap-spec (gen/python) on PYTHONPATH; cap-coordination-kit supplies the
+# authoritative ReservationManager + Handover primitive.
+dependencies = [
+  "cap-sdk>=0.1.0",
+  "cap-coordination-kit>=0.1.0",
+  "grpcio>=1.70.0",
+  "protobuf>=7",
+  "numpy>=1.24",
+  "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+
+[tool.setuptools.packages.find]
+include = ["cap_bench*"]

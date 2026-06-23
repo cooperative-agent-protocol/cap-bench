@@ -1,0 +1,95 @@
+"""skill 共通ユーティリティ (完了判定、結果型)。"""
+
+from __future__ import annotations
+
+import asyncio
+import enum
+import logging
+import math
+from dataclasses import dataclass
+
+from cap_sdk.hardware_interface import JointCommandInterface, MobilityInterface
+
+logger = logging.getLogger(__name__)
+
+
+class SkillStatus(enum.Enum):
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    TIMEOUT = "TIMEOUT"
+    CANCELLED = "CANCELLED"
+
+
+@dataclass(frozen=True)
+class SkillResult:
+    status: SkillStatus
+    detail: str = ""
+
+
+async def wait_until_joint_reached(
+    hal: JointCommandInterface,
+    joint_name: str | list[str],
+    target_rad: float,
+    *,
+    tolerance_rad: float = 0.05,
+    timeout_sec: float = 10.0,
+    poll_hz: float = 20.0,
+    abort: asyncio.Event | None = None,
+) -> bool:
+    """関節が target_rad の近傍に到達するまで非同期待機する。
+
+    joint_name に list を渡すと「シム間の関節名 alias」として動作し、
+    どれか一つが target に到達したら成功とみなす。
+    (例: pangaea/operasim では "vessel_pin_joint"、Unity OperaSim-PhysX では
+     "dump_joint" と関節名が異なる mst110cr のベッセルなどで使う)
+
+    abort (asyncio.Event) がセットされたら即 False を返す (safety 層からの中断)。
+
+    Returns:
+        到達したら True、timeout/abort なら False。
+    """
+    candidates = [joint_name] if isinstance(joint_name, str) else list(joint_name)
+    deadline = asyncio.get_event_loop().time() + timeout_sec
+    interval = 1.0 / poll_hz
+    while asyncio.get_event_loop().time() < deadline:
+        if abort is not None and abort.is_set():
+            logger.info("[skill] wait_until_joint_reached aborted")
+            return False
+        for name in candidates:
+            current = hal.get_position(name)
+            if abs(current - target_rad) <= tolerance_rad:
+                logger.debug("[skill] %s reached %.3f (target=%.3f)", name, current, target_rad)
+                return True
+        await asyncio.sleep(interval)
+    last_vals = {name: hal.get_position(name) for name in candidates}
+    logger.warning(
+        "[skill] timeout: joints=%s target=%.3f last=%s tol=%.3f",
+        candidates, target_rad, last_vals, tolerance_rad,
+    )
+    return False
+
+
+async def wait_until_pose_near(
+    hal: MobilityInterface,
+    target_x: float,
+    target_y: float,
+    *,
+    tolerance_m: float = 0.3,
+    timeout_sec: float = 60.0,
+    poll_hz: float = 10.0,
+    abort: asyncio.Event | None = None,
+) -> bool:
+    """車体が (target_x, target_y) の近傍に到達するまで非同期待機する。
+
+    abort (asyncio.Event) がセットされたら即 False。
+    """
+    deadline = asyncio.get_event_loop().time() + timeout_sec
+    interval = 1.0 / poll_hz
+    while asyncio.get_event_loop().time() < deadline:
+        if abort is not None and abort.is_set():
+            return False
+        x, y, _, _ = hal.get_odometry()
+        if math.hypot(x - target_x, y - target_y) <= tolerance_m:
+            return True
+        await asyncio.sleep(interval)
+    return False
