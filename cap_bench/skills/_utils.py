@@ -1,4 +1,4 @@
-"""skill 共通ユーティリティ (完了判定、結果型)。"""
+"""Common skill utilities (completion checks, result types)."""
 
 from __future__ import annotations
 
@@ -36,17 +36,17 @@ async def wait_until_joint_reached(
     poll_hz: float = 20.0,
     abort: asyncio.Event | None = None,
 ) -> bool:
-    """関節が target_rad の近傍に到達するまで非同期待機する。
+    """Asynchronously wait until the joint reaches the neighborhood of target_rad.
 
-    joint_name に list を渡すと「シム間の関節名 alias」として動作し、
-    どれか一つが target に到達したら成功とみなす。
-    (例: pangaea/operasim では "vessel_pin_joint"、Unity OperaSim-PhysX では
-     "dump_joint" と関節名が異なる mst110cr のベッセルなどで使う)
+    Passing a list as joint_name makes it act as a "cross-sim joint-name alias", treating
+    success as any one of them reaching the target.
+    (e.g. used for the mst110cr vessel, whose joint name differs: "vessel_pin_joint" in
+     pangaea/operasim vs. "dump_joint" in Unity OperaSim-PhysX)
 
-    abort (asyncio.Event) がセットされたら即 False を返す (safety 層からの中断)。
+    Returns False immediately if abort (asyncio.Event) is set (interruption from the safety layer).
 
     Returns:
-        到達したら True、timeout/abort なら False。
+        True if reached, False on timeout/abort.
     """
     candidates = [joint_name] if isinstance(joint_name, str) else list(joint_name)
     deadline = asyncio.get_event_loop().time() + timeout_sec
@@ -79,9 +79,9 @@ async def wait_until_pose_near(
     poll_hz: float = 10.0,
     abort: asyncio.Event | None = None,
 ) -> bool:
-    """車体が (target_x, target_y) の近傍に到達するまで非同期待機する。
+    """Asynchronously wait until the body reaches the neighborhood of (target_x, target_y).
 
-    abort (asyncio.Event) がセットされたら即 False。
+    Returns False immediately if abort (asyncio.Event) is set.
     """
     deadline = asyncio.get_event_loop().time() + timeout_sec
     interval = 1.0 / poll_hz

@@ -1,8 +1,9 @@
-"""ReAct ループ用の Tool 抽象 (Site/Machine 共用)。
+"""Tool abstraction for the ReAct loop (shared by Site/Machine).
 
-Tool = LLM に見せる 1 つの行動。`name` / `description` / `input_schema` (JSON Schema)
-を持ち、`execute(args, ctx)` で実体を呼ぶ。`is_concurrency_safe` で read 系の並列実行を、
-`max_result_chars` で結果サイズを制御する (src の ReAct blueprint を Python 移植)。
+A Tool is a single action exposed to the LLM. It holds `name` / `description` /
+`input_schema` (JSON Schema) and invokes the implementation via `execute(args, ctx)`.
+`is_concurrency_safe` enables parallel execution of read-type tools, and
+`max_result_chars` bounds the result size (a Python port of the ReAct blueprint in src).
 """
 
 from __future__ import annotations
@@ -14,30 +15,31 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
-# Anthropic tools API の name 制約。'.' は不可なので skill 名 (construction.dump 等) は
-# そのまま tool 名にできない → sanitize_tool_name() で '_' に置換する。
+# Name constraint of the Anthropic tools API. '.' is not allowed, so skill names
+# (e.g. construction.dump) cannot be used directly as tool names -> replace with '_'
+# via sanitize_tool_name().
 TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
 
 
 def sanitize_tool_name(name: str) -> str:
-    """Anthropic tools API の name 制約 (^[a-zA-Z0-9_-]{1,128}$) に合わせる。"""
+    """Conform to the Anthropic tools API name constraint (^[a-zA-Z0-9_-]{1,128}$)."""
     s = re.sub(r"[^a-zA-Z0-9_-]", "_", name)[:128]
     return s or "tool"
 
 
 @dataclass
 class ToolContext:
-    """Tool 実行時に渡す共有コンテキスト。
+    """Shared context passed when a Tool is executed.
 
-    Site / Machine で必要な参照だけ埋める (未使用フィールドは None で良い)。
-    `abort` は ReActLoop・skill・safety 層が共有する単一キャンセル channel。
+    Fill only the references needed by the Site / Machine (unused fields may be None).
+    `abort` is the single cancellation channel shared by the ReActLoop, skills, and safety layer.
     """
 
     hal: Any | None = None
-    world: Any | None = None              # WorldModel / ConstructionSite 等
+    world: Any | None = None              # WorldModel / ConstructionSite, etc.
     machine_id: str = ""
     abort: asyncio.Event | None = None
-    scratch: dict[str, Any] = field(default_factory=dict)  # tool 間の受け渡し (plan_path → dispatch 等)
+    scratch: dict[str, Any] = field(default_factory=dict)  # handoff between tools (plan_path -> dispatch, etc.)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def aborted(self) -> bool:
@@ -46,12 +48,12 @@ class ToolContext:
 
 @dataclass
 class ToolResult:
-    """Tool 実行結果。`content` が LLM に返る本文。"""
+    """Tool execution result. `content` is the body returned to the LLM."""
 
     content: str
     is_error: bool = False
-    is_final: bool = False  # finish 系: True なら ReAct ループを終了させる
-    payload: Any = None     # 呼び出し側 (agent) が拾う構造化データ (LLM には渡さない)
+    is_final: bool = False  # finish-type: if True, terminate the ReAct loop
+    payload: Any = None     # structured data picked up by the caller (agent); not passed to the LLM
 
 
 @runtime_checkable
@@ -67,7 +69,7 @@ class Tool(Protocol):
 
 @dataclass
 class FunctionTool:
-    """関数から Tool を作る簡便実装。同期/非同期どちらの fn も受ける。"""
+    """Convenience implementation that builds a Tool from a function. Accepts either a sync or async fn."""
 
     name: str
     description: str
@@ -84,15 +86,16 @@ class FunctionTool:
 
 
 def to_tool_spec(tool: Tool) -> dict[str, Any]:
-    """Anthropic messages API の tools[] エントリへ変換。
+    """Convert to a tools[] entry of the Anthropic messages API.
 
-    name が API 制約に違反する場合は即 raise する (FakeModelClient テストでも検出できる
-    fail-fast ガード。skill 名のような '.' 入り名は sanitize_tool_name で前処理すること)。
+    Raises immediately if the name violates the API constraint (a fail-fast guard that is
+    also detectable in FakeModelClient tests. Names containing '.', such as skill names,
+    must be preprocessed with sanitize_tool_name).
     """
     if not TOOL_NAME_RE.match(tool.name):
         raise ValueError(
-            f"tool name {tool.name!r} は Anthropic tools API 制約 {TOOL_NAME_RE.pattern} に違反。"
-            f" sanitize_tool_name() を使ってください。"
+            f"tool name {tool.name!r} violates the Anthropic tools API constraint {TOOL_NAME_RE.pattern}."
+            f" Use sanitize_tool_name()."
         )
     return {
         "name": tool.name,

@@ -1,12 +1,11 @@
-"""ROS2/HTTP 依存無しのモック HAL。pytest や macOS でのスキルロジック検証用。
+"""Mock HAL with no ROS2/HTTP dependencies. For verifying skill logic under pytest or on macOS.
 
-HttpOperasimHal / Ros2OperasimHal と **同じ method set** (OPERASIM_HAL_API) を
-提供する。send_* は publish 履歴 (publish_history) に積み、get_* は cache から
-返す。
+Provides the **same method set** (OPERASIM_HAL_API) as HttpOperasimHal / Ros2OperasimHal.
+send_* push onto the publish history (publish_history), and get_* return from cache.
 
-`set_position(joint, value)` を呼ぶと、内部の `_joint_positions` を
-即座に value に書き換える (= MuJoCo の PD 動的追従ではなく瞬時追従)。
-スキルの `wait_until_joint_reached` のロジック検証に十分。
+Calling `set_position(joint, value)` immediately rewrites the internal `_joint_positions`
+to value (= instant tracking, not MuJoCo's PD dynamic tracking).
+Sufficient for verifying the skill's `wait_until_joint_reached` logic.
 """
 
 from __future__ import annotations
@@ -19,24 +18,24 @@ from cap_bench.hal import _msgs as msgs
 
 
 class MockJointHal(JointCommandInterface, MobilityInterface):
-    """非同期スキルの完了判定を確認するための瞬時追従モック (全 API 対応)。"""
+    """Instant-tracking mock for verifying async-skill completion detection (full API coverage)."""
 
     def __init__(self, joint_names: list[str]):
         self._joint_names = list(joint_names)
         self._joint_positions: dict[str, float] = dict.fromkeys(self._joint_names, 0.0)
-        # 走行
+        # locomotion
         self._linear_x = 0.0
         self._angular_z = 0.0
         self._x = 0.0
         self._y = 0.0
         self._yaw = 0.0
-        # publish 履歴 (test 用にコマンドの順序を検証)
+        # publish history (verifies command ordering in tests)
         self.publish_history: list[tuple[str, Any]] = []
         # cache for get_*
         self._cached_groundtruth: msgs.Odometry | None = None
         self._cached_clock: msgs.Clock = {"clock": {"sec": 0, "nanosec": 0}}
 
-    # ─── CAP 標準 HAL ──────────────────────────────────────────────────
+    # ─── CAP standard HAL ──────────────────────────────────────────────
     def set_position(self, joint_name: str, position_rad: float) -> None:
         self.send_joint_cmd(joint_name, float(position_rad))
 
@@ -63,7 +62,7 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
     def has_arrived(self) -> bool:
         return True
 
-    # ─── OperaSim 拡張 (subscribe 相当: sim へ送信) ────────────────────
+    # ─── OperaSim extensions (subscribe-equivalent: send to sim) ───────
     def send_tracks_cmd_vel(self, linear_x: float, angular_z: float) -> None:
         self._linear_x = float(linear_x)
         self._angular_z = float(angular_z)
@@ -79,7 +78,7 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
         self.publish_history.append((joint_name, float(value)))
 
     def send_joint_setpoint(self, joint_name: str, value: float) -> None:
-        # cmd と同じ挙動 (OperaSim 互換)
+        # same behavior as cmd (OperaSim compatible)
         self.send_joint_cmd(joint_name, value)
 
     def send_front_cmd(
@@ -120,7 +119,7 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
             self._joint_positions[k] = 0.0
         self.publish_history.append(("reset", None))
 
-    # ─── OperaSim 拡張 (publish 相当: sim から取得) ────────────────────
+    # ─── OperaSim extensions (publish-equivalent: read from sim) ───────
     def get_joint_states(self) -> msgs.JointState:
         names = list(self._joint_names)
         return {
@@ -158,11 +157,11 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
         return self._cached_groundtruth or self.get_odom()
 
     def get_world_pose(self) -> dict[str, Any] | None:
-        """world 絶対 pose (RTK GNSS 相当)。
+        """Absolute world pose (RTK GNSS equivalent).
 
-        _cached_groundtruth が設定されていれば、その position/orientation を world pose として返す
-        (実機の world pose は full 3D 姿勢を持つ。slope 等のテストはここに姿勢を注入する)。
-        無ければ走行状態 (_x, _y, _yaw) から構築する。
+        If _cached_groundtruth is set, return its position/orientation as the world pose
+        (a real machine's world pose carries a full 3D attitude; slope tests, etc. inject
+        the attitude here). Otherwise build it from the locomotion state (_x, _y, _yaw).
         """
         import math
         gt = self._cached_groundtruth
@@ -202,7 +201,7 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
     def get_clock(self) -> msgs.Clock:
         return dict(self._cached_clock)  # type: ignore[return-value]
 
-    # ─── OperaSim 拡張 (service) ──────────────────────────────────────
+    # ─── OperaSim extensions (service) ────────────────────────────────
     def spawn_urdf_model(self, model_name: str, **kwargs: Any) -> msgs.SpawnModelResponse:  # noqa: ARG002
         return {"success": True, "status_message": f"mock spawn: {model_name}"}
 

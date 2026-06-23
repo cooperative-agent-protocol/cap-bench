@@ -1,13 +1,13 @@
-"""Claude Site Agent の ReAct tools。
+"""ReAct tools for the Claude Site Agent.
 
-tool → CAP 動作の対応付け:
-- query_fleet_status / query_world_model : read-only 観測 (concurrency-safe)
-- plan_path                              : pangaea oracle, Site/fusion_viz 確認用
-- dispatch_work_order                    : WorkOrder を組み立て servicer.send_to_machine
-- wait_for_progress                      : 記録された ProgressEvent を終端まで待つ
-- finish                                 : ループ終了
+tool -> CAP action mapping:
+- query_fleet_status / query_world_model : read-only observation (concurrency-safe)
+- plan_path                              : pangaea oracle, for Site/fusion_viz inspection
+- dispatch_work_order                    : assemble a WorkOrder and servicer.send_to_machine
+- wait_for_progress                      : wait until a recorded ProgressEvent reaches a terminal state
+- finish                                 : end the loop
 
-agent は ctx.extra["site"] で参照する (servicer / 記録状態 / world を保持)。
+The agent references it via ctx.extra["site"] (which holds the servicer / recorded state / world).
 """
 
 from __future__ import annotations
@@ -40,11 +40,11 @@ logger = logging.getLogger(__name__)
 
 _TERMINAL = TERMINAL_TASK_STATE_NAMES
 
-# 移動系 skill: dispatch 時に goal_x/goal_y を保証する対象 (オペレータが自分で経路計画するため)。
+# Movement skills: those for which goal_x/goal_y is guaranteed at dispatch time (since the operator plans its own path).
 _MOVE_SKILLS = {SkillName.MOVE.value, SkillName.HAUL.value}
 
-# dump は走行 skill ではないが、zone 外 preflight で弾かれた時に Machine cognitive 層が
-# 同じ WorkOrder params から排土ゾーンへ戻れるよう goal hint を同梱する。
+# dump is not a driving skill, but include a goal hint so that when it is rejected by the out-of-zone preflight,
+# the Machine cognitive layer can return to the dump zone from the same WorkOrder params.
 _GOAL_HINT_SKILLS = _MOVE_SKILLS | {SkillName.DUMP.value}
 
 
@@ -182,11 +182,11 @@ async def _query_world(args: dict, ctx: ToolContext) -> ToolResult:  # noqa: ARG
 
 
 async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
-    """pangaea で経路を計画し、fused terrain の勾配情報を可視化用に添える。
+    """Plan a path with pangaea and attach fused-terrain slope information for visualization.
 
-    Unity OperaSim を実世界として扱うライブ検証では、pangaea/MuJoCo は物理成立性の判定には使わない。
-    手順は ① pangaea A* で幾何経路を確定 → ② 確定経路*全体*の最悪勾配を fused terrain から算出
-    (worst_slope_along) → ③ WorldModel/fusion_viz へ経路と勾配を surface、まで。
+    In live verification that treats Unity OperaSim as the real world, pangaea/MuJoCo is not used to judge physical feasibility.
+    The procedure is: (1) finalize a geometric path with pangaea A* -> (2) compute the worst slope of the *entire* finalized
+    path from the fused terrain (worst_slope_along) -> (3) surface the path and slope to the WorldModel/fusion_viz.
     """
     site = ctx.extra["site"]
     goal = (float(args["goal_x"]), float(args["goal_y"]))
@@ -197,12 +197,13 @@ async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
     terrain = getattr(wm, "terrain", None) if wm is not None else None
     oracle = getattr(site, "plan_oracle", None)
 
-    # start は機体の **実トラッキング pose** を優先する (FusionService が実世界 operasim/Unity から
-    # 取り込んだ現在地)。実機の現在地に対して計画してこそ意味がある。start_x/y は override/代替始点。
-    # 追跡済みかは「座標が原点近傍か」ではなく has_pose フラグで判定する。world フレームでは
-    # 原点近傍も正当な位置なので near-zero ヒューリスティックは誤判定する (cold-start race で
-    # pose 未取得のまま (0,0) を始点にすると、機体が決して通らない原点起点のデタラメ経路を
-    # 検証/実行してしまう)。pose も明示 start も無ければ計画せず is_error を返す。
+    # The start prefers the machine's **real tracked pose** (the current position that FusionService ingested from
+    # the real-world operasim/Unity). Planning is only meaningful against the real machine's current position. start_x/y
+    # is an override/alternative start point. Whether the pose is tracked is judged by the has_pose flag, not by "is the
+    # coordinate near the origin". In the world frame, near-origin is also a valid position, so the near-zero heuristic
+    # misjudges (in a cold-start race, using (0,0) as the start while the pose is not yet obtained would verify/execute a
+    # bogus origin-based path that the machine would never traverse). If neither a pose nor an explicit start is available,
+    # do not plan and return is_error.
     member = wm.member(mid) if (mid and wm is not None) else None
     has_start_args = (args.get("start_x") is not None and args.get("start_y") is not None)
     if member is not None and getattr(member, "has_pose", False):
@@ -216,8 +217,9 @@ async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
                        "Retry after pose ingestion or provide explicit start_x/start_y."),
         }, ensure_ascii=False), is_error=True)
 
-    # 他機体を障害物として自動追加する (経路計画が他機を回避 — 積込で逆側に居る掘削機/運搬車を
-    # 貫いて衝突するのを防ぐ。LLM が obstacles を渡さなくても常に効かせる)。半径は機体実寸+マージンの円近似。
+    # Auto-add other machines as obstacles (so path planning avoids them — preventing a collision by driving through
+    # an excavator/carrier sitting on the opposite side during loading. Always in effect even if the LLM does not pass
+    # obstacles). The radius is a circular approximation of the machine's actual size + margin.
     targets = getattr(site, "_targets", None) or []
     for omid in targets:
         if omid == mid or wm is None:
@@ -239,7 +241,7 @@ async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
         )
         obstacles.extend((float(o["x"]), float(o["y"]), float(o["r"])) for o in terrain_no_go)
 
-    # ① 幾何経路を確定。pangaea が無い/解けない場合は実行せず失敗を返す。
+    # (1) Finalize the geometric path. If pangaea is absent/cannot solve, do not execute and return a failure.
     if oracle is None:
         return ToolResult(content=json.dumps({
             "error": "pangaea_oracle_unavailable",
@@ -278,10 +280,10 @@ async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
         }, ensure_ascii=False), is_error=True)
     route = Route(waypoints=wps, plan_id=full.get("plan_id", "pangaea-plan"))
 
-    # ② 確定経路*全体*の最悪勾配 (start→goal 直線でなく実 waypoints 上)。
+    # (2) Worst slope of the *entire* finalized path (along the actual waypoints, not the start->goal straight line).
     worst_slope = terrain.worst_slope_along(route.waypoints) if terrain is not None else 0.0
 
-    # ③ 物理成立性は Unity 実走行で判定する。Route.feasible は dynamics verdict 用なので未設定のまま。
+    # (3) Physical feasibility is judged by the real Unity run. Route.feasible is for the dynamics verdict, so leave it unset.
     route.slope_deg = round(worst_slope, 2)
     route.feasible = None
     ctx.scratch[route.plan_id] = route
@@ -344,11 +346,11 @@ async def _dispatch(args: dict, ctx: ToolContext) -> ToolResult:
                        "send only destination_zone or goal_x/goal_y. The machine reads the shared canvas, "
                        "calls its own plan_path, and executes the resulting machine-side plan_id."),
         }, ensure_ascii=False), is_error=True)
-    # 移動系 skill と dump には goal_x/goal_y を保証する。経路は **オペレータ(Machine cognitive)** が共有
-    # キャンバスを参照して自分で計画するので、監督は「どこへ」だけを渡す。
-    # ただしゾーン中心が他機/地形 no-go に食い込む場合があるため、ゾーン半径も hint として同梱する。
-    # Machine 側 plan_path はこの半径内で安全な最終姿勢を選ぶ。これは Site 経路注入ではなく目標許容域。
-    # dump は zone 外 preflight 後の復帰用 hint として使う (dump motion 自体はこの座標を使わない)。
+    # For movement skills and dump, guarantee goal_x/goal_y. Since the path is planned by the **operator (Machine cognitive)**
+    # itself by referencing the shared canvas, the supervisor passes only "where to".
+    # However, because the zone center may intrude into another machine/terrain no-go, also include the zone radius as a hint.
+    # The Machine-side plan_path chooses a safe final pose within this radius. This is a goal tolerance region, not Site route injection.
+    # For dump, use it as a recovery hint after the out-of-zone preflight (the dump motion itself does not use these coordinates).
     if skill in _GOAL_HINT_SKILLS:
         for zid in (args.get("destination_zone"), args.get("target_zone")):
             z = site.world.zones.get(zid) if zid else None
@@ -359,12 +361,12 @@ async def _dispatch(args: dict, ctx: ToolContext) -> ToolResult:
                 params.setdefault("goal_zone_id", str(z.zone_id))
                 break
 
-    # 論理土工の自動計上情報 (skill が SUCCEEDED した時に Site が WorldModel を更新する)。
-    # sim は土を物理転送しないので、積込/排土の土量は Site が状態として一元管理する。
+    # Auto-accounting info for abstract earthwork (the Site updates the WorldModel when the skill SUCCEEDED).
+    # Since the sim does not physically transfer soil, the Site centrally manages the loaded/dumped soil volume as state.
     acc: dict | None = None
     if skill == SkillName.LOAD.value:
-        # B: 1 load WorkOrder で運搬車を満載にする。計上量は target_volume_m3 (満載まで積む量)。
-        # load_truck が容量で clamp するので、target=残容量 を渡せば 1 回で満載になる。
+        # B: fill the carrier with a single load WorkOrder. The accounted amount is target_volume_m3 (the volume to load until full).
+        # Since load_truck clamps by capacity, passing target=remaining capacity fills it in one go.
         dig_zone = args.get("source_zone") or args.get("target_zone")
         if not dig_zone:
             return ToolResult(content=json.dumps({
@@ -431,7 +433,7 @@ async def _wait_for_progress(args: dict, ctx: ToolContext) -> ToolResult:
 
 
 async def _query_machine_pose(args: dict, ctx: ToolContext) -> ToolResult:
-    """機体の現在地・積載量・在ゾーンを返す (協調判断用の観測)。"""
+    """Return the machine's current position, payload, and current zone (observation for coordination decisions)."""
     site = ctx.extra["site"]
     mid = args["machine_id"]
     wm = site.world_model
@@ -445,7 +447,7 @@ async def _query_machine_pose(args: dict, ctx: ToolContext) -> ToolResult:
 
 
 async def _wait_until_at_zone(args: dict, ctx: ToolContext) -> ToolResult:
-    """機体がゾーン半径内に入る (=到着する) まで待つ。積込ランデブーの中間状態待ち。"""
+    """Wait until the machine enters the zone radius (= arrives). Waiting for an intermediate state of the loading rendezvous."""
     site = ctx.extra["site"]
     mid = args["machine_id"]
     zid = args["zone_id"]
@@ -481,7 +483,7 @@ async def _wait_until_at_zone(args: dict, ctx: ToolContext) -> ToolResult:
 
 
 async def _query_job_progress(args: dict, ctx: ToolContext) -> ToolResult:
-    """排土ゾーンの達成量/目標/比率/完了フラグを返す (サイクル終了判断用)。"""
+    """Return the dump zone's achieved amount/target/ratio/completion flag (for deciding whether the cycle is done)."""
     site = ctx.extra["site"]
     zid = args.get("dump_zone_id")
     if not zid:
@@ -498,10 +500,10 @@ async def _query_job_progress(args: dict, ctx: ToolContext) -> ToolResult:
 
 
 async def _run_cooperative_skill(args: dict, ctx: ToolContext) -> ToolResult:
-    """N 機協調スキルを 1 つの高レベルプリミティブとして実行する (開始/終了を参加機横断で判定)。
+    """Execute an N-machine cooperative skill as a single high-level primitive (judging start/end across participating machines).
 
-    例: cooperative_load (掘削機が運搬車を満載にする)。roles で役割→machine_id を束縛する。
-    協調の機構 (配置→協調実行→共同完了判定) は cooperative パッケージに隠蔽され再利用可能。
+    Example: cooperative_load (an excavator fills a carrier). roles binds role -> machine_id.
+    The coordination machinery (placement -> cooperative execution -> joint completion judgment) is hidden inside the cooperative package and reusable.
     """
     from cap_bench.cooperative import COOPERATIVE_SKILLS, Coordinator
     name = args.get("skill", "")

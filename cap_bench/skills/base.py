@@ -1,12 +1,11 @@
-"""Skill 抽象 — ポリシー差替可能な行動単位。
+"""Skill abstraction — a policy-swappable unit of behavior.
 
-`Skill` は scripted (現コルーチン) でも learned (将来 MJX policy) でも同じ interface:
+`Skill` has the same interface whether scripted (current coroutines) or learned (future MJX policy):
     async run(hal, params, *, abort) -> SkillResult
 
-Machine Agent の dispatch table は `dict[str, Skill]`。cognitive ReAct ループでは
-各 Skill を `SkillTool` でラップして LLM の tool として公開する (cognitive.py)。
-learned policy への差替は §F (obs_action.py + LearnedSkill) を参照 — Skill interface は
-変えない seam。
+The Machine Agent's dispatch table is `dict[str, Skill]`. In the cognitive ReAct loop, each Skill is
+wrapped in a `SkillTool` and exposed as an LLM tool (cognitive.py). For swapping in a learned policy
+see §F (obs_action.py + LearnedSkill) — the Skill interface is the seam that does not change.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from cap_sdk.hardware_interface import JointCommandInterface
 
 from ._utils import SkillResult, SkillStatus
 
-# scripted skill の関数シグネチャ: (hal, params, *, abort) -> Awaitable[SkillResult]
+# scripted skill function signature: (hal, params, *, abort) -> Awaitable[SkillResult]
 ScriptedFn = Callable[..., Awaitable[SkillResult]]
 
 
@@ -38,13 +37,13 @@ class Skill(Protocol):
 
 @dataclass
 class ScriptedSkill:
-    """コルーチンを Skill にする実装。既存 `execute_dump` 等をラップする。"""
+    """Implementation that turns a coroutine into a Skill. Wraps existing functions like `execute_dump`."""
 
     name: str
     description: str
     input_schema: dict[str, Any]
     fn: ScriptedFn
-    bound: dict[str, Any] = field(default_factory=dict)  # 機種固有の束縛引数 (joint_name 等)
+    bound: dict[str, Any] = field(default_factory=dict)  # machine-specific bound args (joint_name etc.)
 
     async def run(
         self, hal: JointCommandInterface, params: dict[str, Any], *, abort: asyncio.Event | None = None

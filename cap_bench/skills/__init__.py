@@ -1,8 +1,8 @@
-"""CAP skill の Python 実装群。
+"""Python implementations of the CAP skills.
 
-各スキルは `Skill` interface (async run(hal, params, *, abort) -> SkillResult) を満たす。
-scripted (現コルーチン) と learned (将来 MJX policy) を同じ interface で差替できる。
-`build_skill_registry(machine_id)` が機種ごとの skill dict を組み立てる。
+Each skill satisfies the `Skill` interface (async run(hal, params, *, abort) -> SkillResult).
+Scripted (current coroutines) and learned (future MJX policy) are swappable behind the same
+interface. `build_skill_registry(machine_id)` assembles the per-machine skill dict.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ async def _dump_adapter(
     feedback_required: bool = True,
     abort: asyncio.Event | None = None,
 ) -> SkillResult:
-    """execute_dump (keyword-only signature) を Skill 関数形に橋渡しする。"""
+    """Bridge execute_dump (keyword-only signature) into the Skill function form."""
     merged = {k: str(v) for k, v in params.items()}
     merged.setdefault("feedback_required", "true" if feedback_required else "false")
     return await execute_dump(hal, joint_name=joint_name, parameters=merged)
@@ -73,7 +73,7 @@ def make_dump_skill(joint_name: str, *, feedback_required: bool = True) -> Scrip
 
 
 def build_skill_registry(machine_id: str) -> dict[str, Skill]:
-    """機種に応じた skill name -> Skill の dispatch table を構築する。"""
+    """Build the machine-specific skill name -> Skill dispatch table."""
     profile = profile_for(machine_id)
     skills: dict[str, Skill] = {
         SkillName.DUMP: make_dump_skill(
@@ -86,8 +86,8 @@ def build_skill_registry(machine_id: str) -> dict[str, Skill]:
     if profile.is_excavator:
         ex = make_excavate_skill()
         skills[SkillName.EXCAVATE] = ex
-        skills[SkillName.EXCAVATE_BATCH] = ex  # CAP canonical name の別名
-        skills[SkillName.LOAD] = make_load_skill()  # 運搬車への積込 (掘削→旋回→放土)
+        skills[SkillName.EXCAVATE_BATCH] = ex  # alias for the CAP canonical name
+        skills[SkillName.LOAD] = make_load_skill()  # loading onto the carrier (dig→swing→release)
     return skills
 
 

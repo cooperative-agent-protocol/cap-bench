@@ -1,13 +1,16 @@
-"""cooperative_load — 掘削機 + 運搬車の協調積込スキル (CooperativeSkill の最初の実装)。
+"""cooperative_load — cooperative loading skill for excavator + carrier (the first CooperativeSkill implementation).
 
-役割: loader=掘削機, receiver=運搬車。手順:
-  ① 共同 precondition: 掘削エリア・排土エリア・両機 pose から協調タスクが積込配置を選び、
-     受け手を荷台が掘削機を向く姿勢へ配置 → 配置完了で開始可。
-  ② 協調実行: 積み手が満載 (受け手の残容量) まで積む (swing を荷台方位へ)。
-  ③ 共同 postcondition: 受け手が満載か を**両機横断で判定** (配置成功 + 積込量到達)。
+Roles: loader=excavator, receiver=carrier. Steps:
+  (1) Joint precondition: from the excavation area, dump area, and both machines' poses, the
+      cooperative task chooses a loading arrangement and places the receiver so its bed faces
+      the excavator -> ready to start once placement completes.
+  (2) Cooperative execution: the loader fills until full (the receiver's remaining capacity)
+      (swinging toward the bed direction).
+  (3) Joint postcondition: judge whether the receiver is full **across both machines** (placement
+      success + load amount reached).
 
-irvs の loading (DUMP_MOVE: swing→follow_waypoints→swing / excavate_and_release) を参照しつつ、
-cap-pangaea では協調配置選択 + 単機スキル (move/load) を Coordinator で束ねる。
+Drawing on irvs loading (DUMP_MOVE: swing -> follow_waypoints -> swing / excavate_and_release),
+cap-pangaea bundles cooperative-arrangement selection + single-machine skills (move/load) via the Coordinator.
 """
 
 from __future__ import annotations
@@ -43,8 +46,8 @@ async def _run_cooperative_load(coord: Coordinator, roles: dict[str, str]) -> Co
                     f"distance {dist_m:.1f}m from center, source radius {radius_m:.1f}m. "
                     "Move the loader into the excavation/source area before cooperative_load.")
 
-        # ① 共同 precondition: 協調タスクが積込配置を選び、受け手を配置する。
-        # 経路は受け手の Machine operator が共有 canvas から自律計画する。
+        # (1) Joint precondition: the cooperative task chooses a loading arrangement and places the receiver.
+        # The receiver's Machine operator autonomously plans the route from the shared canvas.
         try:
             choose_many = getattr(coord, "choose_loading_arrangements", None)
             poses = choose_many(
@@ -78,7 +81,7 @@ async def _run_cooperative_load(coord: Coordinator, roles: dict[str, str]) -> Co
                 f"Receiver {receiver} could not reach any cooperative loading pose "
                 f"(attempted {', '.join(placement_failures)}).")
 
-        # ② 協調実行: 既定は満載まで積む。dump zone に目標土量がある場合は、残 job 量までに抑える。
+        # (2) Cooperative execution: by default load until full. If the dump zone has a target soil volume, cap it at the remaining job amount.
         cap = coord.remaining_capacity(receiver)
         remaining_job = coord.remaining_dump_volume(dump_zone)
         target_load = min(cap, remaining_job) if remaining_job is not None else cap
@@ -89,8 +92,8 @@ async def _run_cooperative_load(coord: Coordinator, roles: dict[str, str]) -> Co
                 payload={"receiver_full": coord.truck_full(receiver),
                          "receiver_payload_m3": round(coord.member(receiver).payload_m3, 2),
                          "target_load_m3": round(target_load, 2)})
-        # 受け手の**実停車 pose** から swing/リーチを再計算 (計画値との停車誤差 ~0.75m+yaw を吸収し、
-        # 放土を実際の荷台中心に置く)。実測不能時は計画値にフォールバック。
+        # Recompute swing/reach from the receiver's **actual parked pose** (absorbs ~0.75m+yaw stopping
+        # error vs. the planned value, placing the release at the actual bed center). Falls back to the planned value when measurement is impossible.
         load_params = {"target_truck": receiver, "target_volume_m3": target_load,
                        "bucket_volume_m3": 1.0, "swing_to_rad": pose["loader_swing_to_rad"],
                        "bed_dist_m": pose["bed_dist_from_loader_m"]}
@@ -99,7 +102,7 @@ async def _run_cooperative_load(coord: Coordinator, roles: dict[str, str]) -> Co
         if geom is not None:
             load_params["swing_to_rad"] = geom["swing_to_rad"]
             load_params["bed_dist_m"] = geom["bed_dist_m"]
-            # WorkOrder parameters はスカラー文字列化されるのでリストでなく x/y 個別に渡す
+            # WorkOrder parameters are stringified as scalars, so pass x/y individually rather than a list
             load_params["bed_center_x"] = geom["bed_center_x"]
             load_params["bed_center_y"] = geom["bed_center_y"]
         await coord.dispatch_and_wait(
@@ -107,7 +110,7 @@ async def _run_cooperative_load(coord: Coordinator, roles: dict[str, str]) -> Co
             parameters=load_params,
             source_zone=source_zone)
 
-        # ③ 共同 postcondition: 受け手が満載か (配置 OK + 積込量到達 を両機横断で判定)。
+        # (3) Joint postcondition: whether the receiver is full (placement OK + load amount reached, judged across both machines).
         full = coord.truck_full(receiver)
         pm = coord.member(receiver).payload_m3
         enough_for_job = remaining_job is not None and pm >= max(0.0, target_load) * 0.95
@@ -121,7 +124,7 @@ async def _run_cooperative_load(coord: Coordinator, roles: dict[str, str]) -> Co
                      "bed_dist_m": pose.get("bed_dist_from_loader_m"),
                      "loading_arrangement": pose})
     finally:
-        coord.release(resource_id, receiver)  # 積込完了/失敗いずれでも協調作業資源を解放する
+        coord.release(resource_id, receiver)  # release the cooperative work resource whether loading succeeds or fails
 
 
 COOPERATIVE_LOAD = CooperativeSkillSpec(

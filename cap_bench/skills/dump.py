@@ -1,14 +1,15 @@
-"""CAP construction.dump スキルの operasim 実装。
+"""operasim implementation of the CAP construction.dump skill.
 
-mst110cr の場合: `vessel_pin_joint` を `tilt_target_rad` まで傾けて待機 → 戻す。
-zx200 の場合: `bucket_joint` を curl-out 方向に傾けて戻す。
+For mst110cr: tilt `vessel_pin_joint` to `tilt_target_rad`, dwell, then return.
+For zx200: tilt `bucket_joint` in the curl-out direction and return.
 
-WorkOrder の `parameters` は CAP 仕様で `map<string, string>`。
-本実装が見るキー:
-- `tilt_target_rad` (float, optional): 傾ける目標角度 (rad)。
-  未指定なら HAL 種別 (joint 名) に応じてデフォルト値を使う。
-- `dwell_sec` (float, optional): 傾けたまま静止する時間。デフォルト 1.0 秒。
-- `volume_m3` (float, optional): 排出量 (現状未使用、Phase 2 で world_model 連動予定)。
+WorkOrder's `parameters` is `map<string, string>` per the CAP spec.
+Keys this implementation reads:
+- `tilt_target_rad` (float, optional): target tilt angle (rad).
+  If unspecified, use a default depending on the HAL type (joint name).
+- `dwell_sec` (float, optional): time to hold still while tilted. Default 1.0 s.
+- `volume_m3` (float, optional): dumped volume (currently unused; planned to be tied into
+  world_model in Phase 2).
 """
 
 from __future__ import annotations
@@ -23,19 +24,20 @@ from cap_bench.types import JointName
 
 logger = logging.getLogger(__name__)
 
-# Unity OperaSim-PhysX 側のベッセル関節名 (pangaea/operasim は vessel_pin_joint)。
-# canonical↔alias の SSoT は contract/machines/*.json だが、dump skill は単体でも使える
-# よう最小限の alias をここに持つ。
+# Vessel joint name on the Unity OperaSim-PhysX side (pangaea/operasim uses vessel_pin_joint).
+# The SSoT for canonical↔alias is contract/machines/*.json, but the dump skill keeps a minimal
+# alias here so it can be used standalone.
 _UNITY_DUMP_JOINT = "dump_joint"
 
-# 機種ごとのデフォルト傾斜目標
+# Default tilt target per machine type
 _DEFAULT_TILT_RAD = {
-    JointName.VESSEL_PIN.value: -1.0,   # mst110cr 荷台ベッセル
-    JointName.BUCKET.value: -1.2,        # zx200 バケット (curl out)
+    JointName.VESSEL_PIN.value: -1.0,   # mst110cr bed vessel
+    JointName.BUCKET.value: -1.2,        # zx200 bucket (curl out)
 }
 
-# シム間の関節名 alias。同じ機体・同じ概念だが実装で名前が異なるケースを吸収する。
-# (joint_states を polling する際にどれか一つが目標値に到達すれば OK とする)
+# Joint-name aliases across sims. Absorbs cases where the same machine and same concept have
+# different names across implementations.
+# (When polling joint_states, reaching the target on any one of them counts as OK.)
 _JOINT_NAME_ALIASES: dict[str, list[str]] = {
     JointName.VESSEL_PIN.value: [JointName.VESSEL_PIN.value, _UNITY_DUMP_JOINT],
 }
@@ -53,23 +55,23 @@ async def execute_dump(
     joint_name: str,
     parameters: dict[str, str] | None = None,
 ) -> SkillResult:
-    """dump スキルを実行する。
+    """Execute the dump skill.
 
     Args:
-        hal: 機体 HAL (JointCommandInterface 実装)
-        joint_name: 制御する関節名 ("vessel_pin_joint" or "bucket_joint")
-        parameters: WorkOrder.parameters (string→string)
+        hal: machine HAL (JointCommandInterface implementation)
+        joint_name: joint to control ("vessel_pin_joint" or "bucket_joint")
+        parameters: WorkOrder.parameters (string->string)
 
     Returns:
-        SkillResult(SUCCEEDED) なら排土完了。FAILED なら HAL/関節エラー、
-        TIMEOUT なら関節が目標角に追従しなかった。
+        SkillResult(SUCCEEDED) means the dump completed. FAILED is a HAL/joint error,
+        TIMEOUT means the joint did not track to the target angle.
     """
     parameters = parameters or {}
     tilt_target_rad = float(parameters.get("tilt_target_rad", _DEFAULT_TILT_RAD.get(joint_name, -1.0)))
     dwell_sec = float(parameters.get("dwell_sec", 1.0))
     feedback_required = _truthy(parameters.get("feedback_required"), default=True)
 
-    # joint 名 alias を解決 (例: vessel_pin_joint は Unity だと dump_joint)
+    # Resolve joint-name aliases (e.g. vessel_pin_joint is dump_joint in Unity)
     observe_joints = _JOINT_NAME_ALIASES.get(joint_name, [joint_name])
     available = set(hal.get_joint_names())
     if feedback_required and not any(j in available for j in observe_joints):
@@ -86,16 +88,16 @@ async def execute_dump(
         joint_name, tilt_target_rad, dwell_sec,
     )
 
-    # vessel_pin_joint は HAL の send_dump_cmd に委譲する。Unity prefab ごとに
-    # /<robot>/dump/cmd と /<robot>/vessel/cmd が混在するため、ROS2 HAL が必要な
-    # alias topic へ同時 publish して吸収する。
+    # vessel_pin_joint is delegated to the HAL's send_dump_cmd. Because /<robot>/dump/cmd and
+    # /<robot>/vessel/cmd are mixed across Unity prefabs, the ROS2 HAL publishes to the needed
+    # alias topics simultaneously to absorb the difference.
     def _send_tilt(value: float) -> None:
         if joint_name == "vessel_pin_joint" and hasattr(hal, "send_dump_cmd"):
-            hal.send_dump_cmd(value)  # OPERA 互換 alias
+            hal.send_dump_cmd(value)  # OPERA-compatible alias
         else:
             hal.set_position(joint_name, value)
 
-    # 1. 傾ける
+    # 1. Tilt
     _send_tilt(tilt_target_rad)
     if feedback_required:
         if not await wait_until_joint_reached(
@@ -111,11 +113,11 @@ async def execute_dump(
     else:
         logger.info("[dump] joint feedback disabled; treating command publish as open-loop actuation")
 
-    # 2. dwell (排土時間)
+    # 2. dwell (dumping time)
     logger.info("[dump] dwell %.1fs", dwell_sec)
     await asyncio.sleep(dwell_sec)
 
-    # 3. 元の姿勢 (0.0 rad = 水平) に戻す
+    # 3. Return to the original pose (0.0 rad = horizontal)
     _send_tilt(0.0)
     if feedback_required:
         if not await wait_until_joint_reached(

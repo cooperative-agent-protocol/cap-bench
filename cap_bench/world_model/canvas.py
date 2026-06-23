@@ -1,16 +1,20 @@
-"""共有「計算キャンバス」 — 経路計画の土台となる現場の一元スナップショット。
+"""Shared "compute canvas" — a single unified site snapshot that path planning builds on.
 
-設計 (オペレータ自律経路計画):
-- **監督 (Site)** は現場の権威 WorldModel (実世界 pose を FusionService が流し込む) から
-  キャンバス = {Site が宣言した作業エリア + 全機の現在位置を障害物円にしたもの} を組み立て、
-  ~2Hz で dashboard へ publish する。
-  「経路計画の計算基盤を全体で一つ持つ」= このキャンバスが唯一の共有substrate。
-- **各オペレータ (Machine cognitive)** はこのキャンバスを `fetch_canvas` で参照しに行き、
-  自分の現在地→目標への回避経路を pangaea oracle で計画・走行する。
-  「発動・実行はそれぞれ」= 計画の発動と走行は各機が行い、詰まれば pangaea で再計画する。
+Design (operator-autonomous path planning):
+- The **Site (supervisor)** assembles the canvas from the authoritative site WorldModel
+  (real-world poses streamed in by FusionService): canvas = {work areas declared by the Site
+  + every machine's current position turned into an obstacle circle}, and publishes it to the
+  dashboard at ~2Hz.
+  "Hold one shared compute substrate for path planning across the whole fleet" = this canvas
+  is the single shared substrate.
+- **Each operator (Machine cognitive)** fetches this canvas via `fetch_canvas` and plans/drives
+  an avoidance path from its current position to its goal using the pangaea oracle.
+  "Triggering and execution are per-machine" = each machine triggers planning and drives, and
+  replans with pangaea if it gets stuck.
 
-dashboard を素のリレー (POST /canvas で上書き保存、GET /canvas で最新返却) として使うので、
-新サーバ/新依存は不要 (Docker の agent は httpx クライアントのみ、という既存制約に整合)。
+The dashboard is used as a plain relay (POST /canvas overwrites the stored value, GET /canvas
+returns the latest), so no new server/dependency is needed (consistent with the existing
+constraint that the Docker agent only has an httpx client).
 """
 
 from __future__ import annotations
@@ -24,13 +28,16 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 PLAN_PROGRESS_PREFIX = "CAP_PLAN_ROUTE "
 
-# 経路計画で他機を回避するための障害物半径 [m] (シャーシ実寸 + マージンの円近似)。
-# zx200/zx120 は履帯+旋回体で大きめ (実外接 ~4.9m)、運搬車はやや小さめ。pangaea へ渡す
-# no-go 半径として使う。loader は積込接近時も**通常の障害物として回避**する
-# (cognitive.plan_path; loader-exclusion は貫通衝突のため撤去済)。loader 半径は実外接寄りに
-# 広げ、純追従制御が near-loader waypoint で内側へ切り込んでも loader 本体へ接触しない余裕を
-# 確保する。積込ポーズは 6.8-8.2m = バケット到達圏 ≒ loader フットプリント外なので、この
-# 半径でも最終ポーズは成立する (到達不能候補は decentralized の pose_idx フォールバックで回避)。
+# Obstacle radius [m] used to avoid other machines during path planning (circular approximation
+# of the real chassis footprint + margin). zx200/zx120 are larger because of tracks + slewing
+# body (real circumscribed ~4.9m); carriers are a bit smaller. Used as the no-go radius passed
+# to pangaea. The loader is also **avoided as a normal obstacle** even when approaching for
+# loading (cognitive.plan_path; the loader-exclusion was removed because it caused pass-through
+# collisions). The loader radius is widened toward its real circumscribed size so that even when
+# pure-pursuit control cuts inward at a near-loader waypoint, there is enough margin not to touch
+# the loader body. The loading pose sits at 6.8-8.2m = the bucket reach envelope ≒ outside the
+# loader footprint, so the final pose is still feasible at this radius (unreachable candidates are
+# handled by the decentralized pose_idx fallback).
 MACHINE_OBS_RADIUS: dict[str, float] = {
     "zx200": 4.5, "mst110cr": 3.0, "ic120": 3.0, "zx120": 4.5, "c30r": 3.0,
 }
@@ -45,14 +52,15 @@ def build_canvas(model: Any, machine_ids: list[str], *, seq: int = 0,
                  reservations: list[dict[str, Any]] | None = None,
                  extra_obstacles: list[dict[str, Any]] | None = None,
                  mean_field: dict[str, Any] | None = None) -> dict[str, Any]:
-    """WorldModel の各機 pose から共有キャンバス dict を組み立てる。
+    """Assemble the shared canvas dict from each machine's pose in the WorldModel.
 
-    pose 未取得 (has_pose=False) の機体は障害物に含めない (cold-start で原点デタラメ障害物を
-    撒かないため)。obstacles は [{machine_id, x, y, r}]。reservations は予約済み資源
-    [{resource_id, holder_id, x, y, r}] — 非保持者は経路計画でこれを no-go として避ける。
-    extra_obstacles は DEM 急傾斜など、機体以外の no-go 円を同じ形式で追加する。
-    mean_field は MeanFieldSnapshot (zone/edge field + shadow price)。Phase A は観測のみだが、
-    Phase B で機体の plan_path が edge/zone price を best-response コストに使う。
+    Machines without a pose yet (has_pose=False) are not included as obstacles (so that we don't
+    scatter bogus origin obstacles at cold-start). obstacles is [{machine_id, x, y, r}].
+    reservations is the reserved resources [{resource_id, holder_id, x, y, r}] — non-holders avoid
+    these as no-go during path planning. extra_obstacles adds non-machine no-go circles in the same
+    format, e.g. steep DEM slopes. mean_field is a MeanFieldSnapshot (zone/edge field + shadow
+    price). Phase A is observation only, but in Phase B each machine's plan_path uses the edge/zone
+    price as a best-response cost.
     """
     zones: list[dict[str, Any]] = []
     site = getattr(model, "site", None)
@@ -113,10 +121,11 @@ _DUMP_ZONE_TYPES = {"DUMP", "DUMP_POINT"}
 
 
 def build_job_progress(model: Any, machine_ids: list[str], *, seq: int = 0) -> dict[str, Any]:
-    """job 進捗を dump zone ごとの moved/target/ratio/done + carrier payload にまとめる。
+    """Summarize job progress per dump zone as moved/target/ratio/done + carrier payload.
 
-    soak / 監視が `GET /job_progress` で完走判定 (done) に使う。`done` は **delivered volume 基準**
-    (target>0 の全 DUMP zone が moved>=target)。可視 zone のみ対象。pose 未追跡 carrier も payload は返す。
+    Used by soak / monitoring via `GET /job_progress` to decide completion (done). `done` is
+    **based on delivered volume** (every DUMP zone with target>0 has moved>=target). Only visible
+    zones are considered. Carriers without a tracked pose still have their payload returned.
     """
     site = getattr(model, "site", None)
     visible = getattr(model, "visible_zone_ids", set())
@@ -148,10 +157,11 @@ def build_job_progress(model: Any, machine_ids: list[str], *, seq: int = 0) -> d
 
 
 class CanvasPublisher:
-    """Site 側: WorldModel から共有キャンバスを組み立て dashboard (/canvas) へ publish する。
+    """Site side: assembles the shared canvas from the WorldModel and publishes it to the
+    dashboard (/canvas).
 
-    FusionService の tick から呼ばれ、内部で hz にスロットルする (pose は毎 tick 更新されるが
-    キャンバスは ~2Hz で十分。経路計画は秒オーダの判断なので)。
+    Called from FusionService's tick and internally throttled to hz (poses update every tick, but
+    ~2Hz is enough for the canvas, since path planning is a seconds-scale decision).
     """
 
     def __init__(self, dashboard_url: str, machine_ids: list[str], *, hz: float = 2.0,
@@ -163,12 +173,12 @@ class CanvasPublisher:
         self._min_interval = 1.0 / max(0.1, hz)
         self._seq = 0
         self._last_t: float | None = None
-        self._client: Any = None  # 遅延生成 (httpx import を publish 時まで遅らせる)
-        # 予約済み資源を幾何付きで返す callable () -> [{resource_id, holder_id, x, y, r}]。無ければ None。
+        self._client: Any = None  # lazily created (defer the httpx import until publish time)
+        # callable returning reserved resources with geometry () -> [{resource_id, holder_id, x, y, r}]. None if absent.
         self._reservation_provider = reservation_provider
-        # DEM 急傾斜などの非機体 no-go を返す callable () -> [{machine_id, kind, x, y, r}]。
+        # callable returning non-machine no-go circles such as steep DEM slopes () -> [{machine_id, kind, x, y, r}].
         self._extra_obstacle_provider = extra_obstacle_provider
-        # MeanFieldSnapshot を返す callable (model) -> dict。無ければ None (mean_field 非搭載)。
+        # callable returning a MeanFieldSnapshot (model) -> dict. None if absent (mean_field not enabled).
         self._mean_field_provider = mean_field_provider
 
     async def publish(self, model: Any) -> None:
@@ -206,9 +216,9 @@ class CanvasPublisher:
                 import httpx
                 self._client = httpx.AsyncClient(timeout=2.0)
             await self._client.post(self._url, json=canvas)
-        except Exception:  # noqa: BLE001 - キャンバス publish 失敗は致命ではない (機体は前回値/avoid で計画)
+        except Exception:  # noqa: BLE001 - a canvas publish failure is not fatal (machines plan from the last value / avoid hints)
             logger.debug("[canvas] publish failed (continuing)", exc_info=True)
-        # job 進捗も同じ throttle/client で push (soak/監視が完走判定に GET する)。失敗は致命でない。
+        # Push job progress over the same throttle/client (soak/monitoring GETs it to decide completion). A failure is not fatal.
         try:
             jp = build_job_progress(model, self._machine_ids, seq=self._seq)
             await self._client.post(self._jp_url, json=jp)
@@ -224,10 +234,10 @@ class CanvasPublisher:
 
 
 async def fetch_canvas(dashboard_url: str) -> dict[str, Any]:
-    """Machine 側: dashboard (/canvas) から最新の共有キャンバスを取得する。
+    """Machine side: fetch the latest shared canvas from the dashboard (/canvas).
 
-    取得失敗 (dashboard 未起動/ネットワーク) は致命でない — 空 dict を返し、呼び側は
-    avoid ヒントのみ / 障害物無しで計画する (best-effort)。
+    A fetch failure (dashboard not running / network) is not fatal — returns an empty dict, and the
+    caller plans with avoid hints only / no obstacles (best-effort).
     """
     if not dashboard_url:
         return {}

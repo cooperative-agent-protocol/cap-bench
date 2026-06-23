@@ -1,19 +1,21 @@
-"""construction.move スキル — 経路追従移動。
+"""construction.move skill — waypoint-following motion.
 
-走行前に **走行姿勢 (アーム上げ)** を取る: 掘削機がアームを下げたまま走るとバケットが地面に
-突っかかる/引きずるため、走行前にブームを上げてバケットを格納する (アーム関節を持つ機体のみ。
-運搬車は no-op)。
+Before driving, take a **travel posture (arm raised)**: if an excavator drives with its arm
+lowered, the bucket catches/drags on the ground, so before driving we raise the boom and stow
+the bucket (only on machines with arm joints; a no-op for carriers).
 
 params:
-- waypoints (JSON str or list[[x,y]]): pangaea plan_path が返した追従経路。
-- goal_x, goal_y (float): plan_path 用の目標 hint。waypoints 無しでは move は実行しない。
-- cruise_speed (float, default 0.5), timeout_sec (float, default 30)。
-HAL: get_odometry() → PurePursuit.step() → send_tracks_cmd_vel()。
+- waypoints (JSON str or list[[x,y]]): the route to follow returned by pangaea plan_path.
+- goal_x, goal_y (float): goal hint for plan_path. move does not run without waypoints.
+- cruise_speed (float, default 0.5), timeout_sec (float, default 30).
+HAL: get_odometry() -> PurePursuit.step() -> send_tracks_cmd_vel().
 
-到達判定: pure-pursuit の厳密許容 (goal_tol 0.5m) に届かなくても、**目標近傍 (≤1.5m) に一定時間
-留まれば到達とみなす** (掘削機/運搬車は目標ゾーン内に居れば作業可能。履帯 catch で最後の数十cm を
-詰め切れず微振動するのを防ぐ)。到達圏内では stuck 検知も抑制する。ただし goal_yaw 指定時 (協調積込で
-荷台向きを精密に合わせる移動) は短絡せず pure-pursuit に委ねる。
+Arrival judgment: even if the strict pure-pursuit tolerance (goal_tol 0.5m) is not reached,
+**we treat it as arrived if it stays near the goal (<=1.5m) for a while** (an excavator/carrier
+can work as long as it is inside the goal zone; this avoids micro-jitter when the tracks catch
+and the last few tens of cm cannot be closed). Within the arrival zone, stuck detection is also
+suppressed. However, when goal_yaw is specified (a motion that precisely aligns the bed heading
+during cooperative loading) we do not short-circuit and defer to pure-pursuit.
 """
 
 from __future__ import annotations
@@ -52,9 +54,9 @@ MOVE_INPUT_SCHEMA = {
 
 
 def _drive_yaw_offset(machine_id: str) -> float:
-    """機体ごとの走行 yaw 補正 [rad]。env CAP_<ID>_DRIVE_YAW_OFFSET_RAD 優先、無ければ profile。
+    """Per-machine drive yaw correction [rad]. env CAP_<ID>_DRIVE_YAW_OFFSET_RAD takes precedence; otherwise the profile.
 
-    既定 0.0 = 無補正。Unity プレハブの base_link 向きが真の前方軸とずれた機体 (ic120 等) のみ非ゼロ。
+    Default 0.0 = no correction. Nonzero only for machines whose Unity-prefab base_link heading is offset from the true forward axis (e.g. ic120).
     """
     if not machine_id:
         return 0.0
@@ -73,12 +75,12 @@ def _drive_yaw_offset(machine_id: str) -> float:
 
 
 def _read_pose(hal: JointCommandInterface) -> tuple[float, float, float, float]:
-    """world 絶対 pose (RTK GNSS 相当) を優先で (x, y, yaw, speed) を返す。
+    """Return (x, y, yaw, speed), preferring the absolute world pose (RTK-GNSS equivalent).
 
-    waypoints / zones は world 系で与えられるため、追従制御も world pose を使う。
-    cmd_vel は車体系 (前進速度/ヨーレート) なのでフレーム非依存で、pose だけ world にすればよい。
-    world pose 未受信時のみ odom (spawn 相対) にフォールバックする。
-    機体ごとの drive_yaw_offset_rad があれば**制御 yaw にのみ**適用する (融合 world pose は無補正)。
+    Since waypoints / zones are given in the world frame, the following control also uses the world pose.
+    cmd_vel is in the body frame (forward speed / yaw rate) and thus frame-independent, so only the pose needs to be in world.
+    Only when the world pose has not been received do we fall back to odom (spawn-relative).
+    If a per-machine drive_yaw_offset_rad exists, apply it **only to the control yaw** (the fused world pose is left uncorrected).
     """
     import math
     offset = _drive_yaw_offset(str(getattr(hal, "_robot_id", "") or getattr(hal, "robot_id", "")))
@@ -109,23 +111,24 @@ def _parse_waypoints(params: dict) -> list[tuple[float, float]]:
     return []
 
 
-# 走行姿勢: ブームを上げてバケットを巻き込み格納 (地面に突っかからない高さ)。掘削機向け。
-# 値は zx200 の可動域内 (boom -1.22..0.96 / arm 0.79..2.53 / bucket -0.61..2.37)。
+# Travel posture: raise the boom and curl the bucket in to stow it (at a height that does not catch on the ground). For excavators.
+# Values are within the zx200 range of motion (boom -1.22..0.96 / arm 0.79..2.53 / bucket -0.61..2.37).
 _TRAVEL_POSTURE: dict[str, float] = {
-    JointName.BOOM.value: -0.8,    # ブームを上げる
-    JointName.ARM.value: 2.0,      # アームを引き込む
-    JointName.BUCKET.value: 2.0,   # バケットを巻き込んで格納
+    JointName.BOOM.value: -0.8,    # raise the boom
+    JointName.ARM.value: 2.0,      # pull the arm in
+    JointName.BUCKET.value: 2.0,   # curl the bucket in to stow it
 }
 
 
 async def _raise_to_travel_posture(
     hal: JointCommandInterface, abort: asyncio.Event | None
 ) -> None:
-    """走行前にアームを走行姿勢へ上げる (アーム関節を持つ掘削機のみ。運搬車は no-op)。
+    """Raise the arm to travel posture before driving (only excavators with arm joints; a no-op for carriers).
 
-    掘削機が掘削姿勢のまま走るとバケットが地面を引きずる/突っかかるため。指令は set_position
-    (→ /<robot>/<joint>/cmd、Unity が subscribe する経路) で送り、best-effort で整定を待つ
-    (整定しなくても走行へ進む。Unity の関節追従は遅く、待ちすぎると走行開始が遅延するため)。
+    Because if an excavator drives in its digging posture, the bucket drags/catches on the ground.
+    Commands are sent via set_position (-> /<robot>/<joint>/cmd, the path Unity subscribes to) and we
+    best-effort wait for settling (we proceed to drive even if it does not settle. Unity's joint tracking
+    is slow, and waiting too long delays the start of driving).
     """
     try:
         available = set(hal.get_joint_names())
@@ -133,8 +136,8 @@ async def _raise_to_travel_posture(
         return
     targets = {j: v for j, v in _TRAVEL_POSTURE.items() if j in available}
     if not targets:
-        return  # アーム無し (運搬車) → 走行姿勢は不要
-    logger.info("[move] 走行姿勢へ (アーム上げ): %s", targets)
+        return  # no arm (carrier) -> no travel posture needed
+    logger.info("[move] to travel posture (arm raised): %s", targets)
     for joint, val in targets.items():
         hal.set_position(joint, val)
     for joint, val in targets.items():
@@ -144,31 +147,33 @@ async def _raise_to_travel_posture(
                                        timeout_sec=3.0, abort=abort)
 
 
-# スタック検知/復帰: 前進を指令しているのに進まない (PhysX で wedge した等) を検出し、
-# 後退+旋回で抜け出す。窓内で _STUCK_MIN_M 未満しか進まなければ stuck と判定。
-_STUCK_WINDOW_S = 4.0      # 進捗を見る時間窓 [s]
-_STUCK_MIN_M = 0.5         # 窓内で前進指令中に進んだ距離がこれ未満 → stuck
-_MAX_RECOVERIES = 4        # 復帰試行の上限 (超えたら失敗報告)
-_RECOVERY_S = 2.5          # 1 回の後退+旋回の時間 [s]
+# Stuck detection/recovery: detect when forward motion is commanded but no progress is made
+# (e.g. wedged in PhysX) and back up + turn to break free. If less than _STUCK_MIN_M is traveled within the window, judge it as stuck.
+_STUCK_WINDOW_S = 4.0      # time window over which to check progress [s]
+_STUCK_MIN_M = 0.5         # distance traveled within the window while commanding forward below this -> stuck
+_MAX_RECOVERIES = 4        # upper bound on recovery attempts (report failure if exceeded)
+_RECOVERY_S = 2.5          # duration of one back-up + turn [s]
 
-# 目標到達の緩和: 掘削機/運搬車は目標ゾーン (半径 ~3m) 内に居れば作業できるので、厳密な pure-pursuit
-# 許容 (0.5m) を最後の数十cm まで詰め切れず微振動する (履帯の catch で進めない) より、目標近傍に
-# 一定時間留まったら到達とみなす。near-goal 圏では「進まない=catch でなく最終接近の微速/整定」なので
-# stuck 検知も抑制する。**goal_yaw 指定時 (協調積込で荷台向きを精密に合わせる移動) は短絡しない。**
-_ARRIVE_RADIUS_M = 1.5     # この距離内なら「実質到達圏」: stuck 検知を抑制し、settle 後に到達確定
-_ARRIVE_SETTLE_S = 3.0     # 到達圏に留まってからこの秒数で到達確定 (pure-pursuit が詰め切れない catch 対策)
+# Relaxed arrival: an excavator/carrier can work as long as it is inside the goal zone (radius ~3m),
+# so rather than micro-jittering because the strict pure-pursuit tolerance (0.5m) cannot be closed
+# over the last few tens of cm (cannot advance due to track catch), we treat it as arrived once it
+# stays near the goal for a while. In the near-goal region, "no progress = not a catch but slow
+# final-approach/settling", so stuck detection is also suppressed.
+# **When goal_yaw is specified (a motion that precisely aligns the bed heading during cooperative loading), do not short-circuit.**
+_ARRIVE_RADIUS_M = 1.5     # within this distance is the "effective arrival zone": suppress stuck detection and confirm arrival after settling
+_ARRIVE_SETTLE_S = 3.0     # confirm arrival after staying in the arrival zone for this many seconds (mitigates a catch pure-pursuit cannot close)
 
 
 async def _recover_from_stuck(
     hal: JointCommandInterface, abort: asyncio.Event | None, direction: float, rate_hz: float = 10.0
 ) -> None:
-    """後退しつつ旋回して wedge から抜け出す。direction(±1)で旋回向きを交互に変える。"""
+    """Back up while turning to break free from a wedge. direction (+/-1) alternates the turn direction."""
     loop = asyncio.get_event_loop()
     t_end = loop.time() + _RECOVERY_S
     while loop.time() < t_end:
         if abort is not None and abort.is_set():
             break
-        hal.send_tracks_cmd_vel(-0.4, 0.6 * direction)   # 後退 + 旋回
+        hal.send_tracks_cmd_vel(-0.4, 0.6 * direction)   # back up + turn
         await asyncio.sleep(1.0 / rate_hz)
     hal.send_tracks_cmd_vel(0.0, 0.0)
 
@@ -184,7 +189,7 @@ async def execute_move(
             detail="no waypoints provided; run plan_path and pass plan_id/waypoints before move",
         )
 
-    # 走行前にアームを走行姿勢へ (掘削機のみ。バケットの地面引きずり防止)。
+    # Raise the arm to travel posture before driving (excavators only; prevents the bucket dragging on the ground).
     await _raise_to_travel_posture(hal, abort)
     if abort is not None and abort.is_set():
         hal.send_tracks_cmd_vel(0.0, 0.0)
@@ -192,8 +197,9 @@ async def execute_move(
 
     cruise = float(params.get("cruise_speed", 0.5))
     pp = PurePursuit(cruise_speed=cruise)
-    # 経路長に応じた最低 timeout を確保する。固定 30s は長経路で不足し、旋回ロス込みの実効速度では
-    # 到達前に timeout → crawl/再試行を招く (RCA)。実効 ~0.4×cruise を保守的に見積もり距離比例で延ばす。
+    # Ensure a minimum timeout proportional to path length. A fixed 30s is insufficient for long
+    # paths, and at the effective speed (including turning losses) it would time out before arrival
+    # -> causing crawl/retries (RCA). Conservatively estimate effective ~0.4x cruise and extend in proportion to distance.
     import math as _math
     path_len = sum(_math.hypot(path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1])
                    for i in range(len(path) - 1)) if len(path) >= 2 else 0.0
@@ -210,9 +216,9 @@ async def execute_move(
     logger.info("[move] start: %d waypoints, goal=%s, goal_yaw=%s, arrival_radius=%.2fm, timeout=%.0fs (path %.1fm)",
                 len(path), path[-1], goal_yaw, arrive_radius, timeout, path_len)
 
-    last_t, last_x, last_y = loop.time(), x, y    # スタック検知用スナップショット
+    last_t, last_x, last_y = loop.time(), x, y    # snapshot for stuck detection
     stuck_count = 0
-    near_goal_since: float | None = None          # 到達圏に入った時刻 (settle 判定用)
+    near_goal_since: float | None = None          # the time the arrival zone was entered (for the settle judgment)
     while loop.time() < deadline:
         if abort is not None and abort.is_set():
             hal.send_tracks_cmd_vel(0.0, 0.0)
@@ -225,8 +231,8 @@ async def execute_move(
             logger.info("[move] reached goal (%.2f, %.2f)", x, y)
             return SkillResult(status=SkillStatus.SUCCEEDED, detail=f"arrived at ({x:.2f},{y:.2f})")
         now = loop.time()
-        # 到達圏判定: 目標近傍では (a) goal_yaw 不要なら settle 後に到達確定、(b) stuck 検知を抑制
-        # (最終接近の微速/整定を wedge と誤判定して無駄な後退旋回で目標から押し出すのを防ぐ)。
+        # Arrival-zone judgment: near the goal, (a) if goal_yaw is not needed, confirm arrival after settling; (b) suppress stuck detection
+        # (prevents misjudging slow final-approach/settling as a wedge and pushing the machine off the goal with needless back-up turns).
         dist_goal = _math.hypot(x - path[-1][0], y - path[-1][1])
         near_goal = dist_goal <= arrive_radius
         if near_goal and goal_yaw is None:
@@ -234,26 +240,26 @@ async def execute_move(
                 near_goal_since = now
             elif now - near_goal_since >= _ARRIVE_SETTLE_S:
                 hal.send_tracks_cmd_vel(0.0, 0.0)
-                logger.info("[move] arrived near goal (%.2f,%.2f), 目標まで %.2fm (settle %.0fs で確定)",
+                logger.info("[move] arrived near goal (%.2f,%.2f), %.2fm to goal (confirmed after %.0fs settle)",
                             x, y, dist_goal, _ARRIVE_SETTLE_S)
                 return SkillResult(status=SkillStatus.SUCCEEDED, detail=f"arrived near ({x:.2f},{y:.2f})")
         elif not near_goal:
             near_goal_since = None
-        # スタック検知: 1 窓ぶん経過ごとに進捗を見る。前進(v>0.1)を指令中なのに窓内で _STUCK_MIN_M
-        # 未満しか進んでいなければ wedge とみなし、後退+旋回で復帰する。到達圏内は抑制。
+        # Stuck detection: check progress once per window. If forward (v>0.1) is being commanded yet
+        # less than _STUCK_MIN_M was traveled within the window, treat it as a wedge and recover by backing up + turning. Suppressed within the arrival zone.
         if now - last_t >= _STUCK_WINDOW_S:
             moved = _math.hypot(x - last_x, y - last_y)
             if not near_goal and v > 0.1 and moved < _STUCK_MIN_M:
                 stuck_count += 1
-                logger.warning("[move] stuck at (%.1f,%.1f): %.1fs で %.2fm のみ前進 (指令 v=%.2f) — 復帰 %d/%d",
+                logger.warning("[move] stuck at (%.1f,%.1f): in %.1fs only %.2fm forward (commanded v=%.2f) — recovery %d/%d",
                                x, y, now - last_t, moved, v, stuck_count, _MAX_RECOVERIES)
                 if stuck_count > _MAX_RECOVERIES:
                     hal.send_tracks_cmd_vel(0.0, 0.0)
                     return SkillResult(status=SkillStatus.TIMEOUT,
-                                       detail=f"move stuck at ({x:.1f},{y:.1f}); 復帰 {_MAX_RECOVERIES} 回失敗 (要再計画)")
+                                       detail=f"move stuck at ({x:.1f},{y:.1f}); recovery failed {_MAX_RECOVERIES} times (replanning required)")
                 await _recover_from_stuck(hal, abort, 1.0 if stuck_count % 2 else -1.0, rate_hz)
                 x, y, _, _ = _read_pose(hal)
-            last_t, last_x, last_y = loop.time(), x, y     # スナップショット更新
+            last_t, last_x, last_y = loop.time(), x, y     # update snapshot
         await asyncio.sleep(1.0 / rate_hz)
 
     hal.send_tracks_cmd_vel(0.0, 0.0)

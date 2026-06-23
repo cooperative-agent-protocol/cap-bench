@@ -1,10 +1,11 @@
-"""CAP Machine Agent の共通基盤。
+"""Common base for the CAP Machine Agent.
 
-cap-sdk の `MachineAgentClient` を直接使うのではなく、operasim 用にひとつ層を挟む:
-- HAL を構築 (`Ros2OperasimHal`)
-- スキル名 → async function のディスパッチテーブルを持つ
-- WorkOrder 受信 → スキル実行 → ack/progress を返す
-- Heartbeat / Manifest はサブクラスが define する
+Rather than using cap-sdk's `MachineAgentClient` directly, we insert one layer
+for operasim:
+- builds the HAL (`Ros2OperasimHal`)
+- holds a dispatch table of skill name -> async function
+- receives a WorkOrder -> runs the skill -> returns ack/progress
+- subclasses define Heartbeat / Manifest
 """
 
 from __future__ import annotations
@@ -35,20 +36,22 @@ from cap_bench.types import HalBackend, MachineMode
 
 logger = logging.getLogger(__name__)
 
-# 後方互換: 旧来の関数ハンドラ型 (現在は Skill オブジェクトを使う)
+# Backward compat: the legacy function-handler type (we now use Skill objects)
 SkillHandler = Callable[[JointCommandInterface, dict[str, str]], Awaitable[SkillResult]]
 
-# world フレーム既定 geofence: 作業域が原点から離れていても誤 trip しない広域境界。
-# gross runaway のみ捕捉する。現場ごとの作業域は CAP_GEOFENCE (= zones と同じ world 系) で絞る。
+# Default world-frame geofence: a wide boundary that does not falsely trip even when
+# the work area is far from the origin. It only catches gross runaway. The per-site
+# work area is narrowed via CAP_GEOFENCE (= same world frame as zones).
 _GEOFENCE_DEFAULT: tuple[float, float, float, float] = (-300.0, -300.0, 300.0, 300.0)
 
 
 def _geofence_from_env() -> tuple[float, float, float, float]:
-    """CAP_GEOFENCE="xmin,ymin,xmax,ymax" (world 座標) を読む。未設定/不正なら広域既定。
+    """Read CAP_GEOFENCE="xmin,ymin,xmax,ymax" (world coordinates). Falls back to the wide default if unset/invalid.
 
-    safety は world 絶対 pose (RTK GNSS 相当) で判定するので、geofence も zones と同じ world 系で
-    与える。旧 odom 前提の原点中心 ±50 を world 作業域 (原点から数十m) に当てると誤発報するため、
-    deployment ごとに env で供給する (CAP_SITE_ZONES と同じ運用)。
+    Safety is evaluated against the absolute world pose (RTK-GNSS equivalent), so the
+    geofence is also given in the same world frame as zones. Applying the old odom-based
+    origin-centered +/-50 to a world work area (tens of meters from the origin) causes
+    false trips, so it is supplied per deployment via env (same practice as CAP_SITE_ZONES).
     """
     raw = os.getenv("CAP_GEOFENCE", "").strip()
     if raw:
@@ -56,26 +59,28 @@ def _geofence_from_env() -> tuple[float, float, float, float]:
             parts = [float(v) for v in raw.split(",")]
             if len(parts) == 4:
                 return (parts[0], parts[1], parts[2], parts[3])
-            logger.warning("[safety] CAP_GEOFENCE は4値 (xmin,ymin,xmax,ymax) 必須: %r — 既定使用", raw)
+            logger.warning("[safety] CAP_GEOFENCE requires 4 values (xmin,ymin,xmax,ymax): %r — using default", raw)
         except ValueError:
-            logger.warning("[safety] CAP_GEOFENCE 解釈失敗: %r — 既定使用", raw)
+            logger.warning("[safety] CAP_GEOFENCE parse failed: %r — using default", raw)
     return _GEOFENCE_DEFAULT
 
 
-# coordinator が決定論的に発動する skill (LLM serve に依存しない、cooperative/decentralized.py 参照)。
-# loader の充填はこれに該当する: cognitive モードでも tactical LLM に実行させると、LLM が積込前に
-# 車体を運搬車側へ寄せる plan_path+move を挟み、固定であるべき loader が場内を徘徊して積込ジオメトリ
-# を壊す (実機で観測)。これらは常に deterministic に (swing のみの execute_load) 実行し、車体を動かさない。
+# Skills the coordinator triggers deterministically (independent of the LLM serve; see
+# cooperative/decentralized.py). Loader filling is one of these: even in cognitive mode,
+# letting the tactical LLM run it makes the LLM insert a plan_path+move that brings the
+# body toward the carrier before loading, so a loader that should stay fixed wanders the
+# site and breaks the loading geometry (observed on the real machine). These always run
+# deterministically (swing-only execute_load) and do not move the body.
 _COORDINATOR_ACTUATED_SKILLS = frozenset({"construction.load"})
 
 
 class CapConstructionMachineAgent:
-    """operasim 用 CAP Machine Agent の共通実装。
+    """Common implementation of the CAP Machine Agent for operasim.
 
-    サブクラスが以下を提供する:
-    - machine_id, machine_type (CAP enum), joint_names (HAL に渡す)
-    - skills: dict[str (CAP skill 名), SkillHandler]
-    - build_manifest() / build_heartbeat() (オプション、デフォルト実装あり)
+    Subclasses provide:
+    - machine_id, machine_type (CAP enum), joint_names (passed to the HAL)
+    - skills: dict[str (CAP skill name), SkillHandler]
+    - build_manifest() / build_heartbeat() (optional; default implementations provided)
     """
 
     machine_id: str = ""
@@ -95,20 +100,20 @@ class CapConstructionMachineAgent:
     ):
         self._server_address = server_address
         self._settings = CapSettings.from_env()
-        # CAP_MACHINE_MODE: deterministic (単一 skill 実行, 既定) | cognitive (戦術 ReAct)
+        # CAP_MACHINE_MODE: deterministic (single-skill execution, default) | cognitive (tactical ReAct)
         self._mode = self._settings.machine_mode
-        self._model_client = model_client  # cognitive 用 (テストで FakeModelClient を inject 可)
+        self._model_client = model_client  # for cognitive (a FakeModelClient can be injected in tests)
         self._abort: asyncio.Event | None = None
-        # contract registry (safety 閾値 / joint 解決)。失敗しても deterministic は動かす。
+        # contract registry (safety thresholds / joint resolution). Even on failure, deterministic still runs.
         try:
             from cap_bench.contract import build_registry
             self._registry = build_registry()
         except Exception:  # noqa: BLE001
             logger.warning("[%s] contract registry unavailable; safety uses defaults", self.machine_id)
             self._registry = None
-        # HAL を生成 (テスト時はモックを inject 可能)。
-        # env CAP_HAL_BACKEND={"http"|"ros2"} で切替 (default: http)。
-        # macOS の DDS 制限 (Tahoe + RoboStack) を回避するため http を default に。
+        # Build the HAL (a mock can be injected during tests).
+        # Switched via env CAP_HAL_BACKEND={"http"|"ros2"} (default: http).
+        # http is the default to work around macOS DDS limitations (Tahoe + RoboStack).
         if hal is None:
             if self._settings.hal_backend is HalBackend.ROS2:
                 from cap_bench.hal.ros2_operasim_hal import Ros2OperasimHal
@@ -117,7 +122,7 @@ class CapConstructionMachineAgent:
                     joint_names=self.joint_names,
                 )
             else:
-                # default: HTTP HAL (pangaea/operasim の HTTP bridge と接続)
+                # default: HTTP HAL (connects to the pangaea/operasim HTTP bridge)
                 from cap_bench.hal.http_operasim_hal import HttpOperasimHal
                 self._hal = HttpOperasimHal(
                     robot_id=self.machine_id,
@@ -127,16 +132,16 @@ class CapConstructionMachineAgent:
         else:
             self._hal = hal
         self._client: MachineAgentClient | None = None
-        self._telemetry: Any = None  # dashboard TelemetrySink (run() で生成、cognitive 推論ログを配信)
-        # CAP 調整層クライアント (run() で client 接続後に生成)。共有資源の予約 + 他機との握手。
+        self._telemetry: Any = None  # dashboard TelemetrySink (created in run(); streams cognitive reasoning logs)
+        # CAP coordination-layer client (created in run() after the client connects). Shared-resource reservation + handshake with other machines.
         self._coord: Any = None
         # pangaea path-planning oracle is out of scope for the offline benchmark
         # (scripted machines move in straight lines); the cooperative cycle tolerates None.
         self._plan_oracle = None
-        # 現在実行中の skill task (キャンセル用)
+        # The currently running skill task (for cancellation)
         self._running_skill: asyncio.Task[Any] | None = None
 
-    # ── manifest / heartbeat (override 可能) ────────────────────────────
+    # ── manifest / heartbeat (overridable) ──────────────────────────────
     def build_manifest(self) -> machine_agent_pb2.CapabilityManifest:
         return machine_agent_pb2.CapabilityManifest(
             machine_id=self.machine_id,
@@ -156,7 +161,7 @@ class CapConstructionMachineAgent:
             fuel_or_battery_percent=100.0,
         )
 
-    # ── on_frame: Site Agent からのメッセージ処理 ──────────────────────
+    # ── on_frame: handling messages from the Site Agent ─────────────────
     async def on_frame(self, frame: runtime_pb2.CapFrame) -> Any:
         if frame.HasField("work_order"):
             return await self._on_work_order(frame)
@@ -183,8 +188,8 @@ class CapConstructionMachineAgent:
             self.machine_id, wo.task_id, wo.skill, sender,
         )
 
-        # deterministic モードでは未知 skill を即 reject。cognitive モードでは
-        # LLM が複数 skill を選べるため、requested_skill が未登録でも受理する。
+        # In deterministic mode, immediately reject an unknown skill. In cognitive mode,
+        # the LLM can choose among multiple skills, so we accept even if the requested_skill is unregistered.
         if self._mode is not MachineMode.COGNITIVE and self.skills.get(wo.skill) is None:
             logger.warning("[%s] unknown skill: %s", self.machine_id, wo.skill)
             header = make_header(sender_id=self.machine_id, receiver_id=sender)
@@ -195,7 +200,7 @@ class CapConstructionMachineAgent:
             )
             return wrap_work_order_ack(header, ack)
 
-        # ACK (DECISION_ACCEPTED) を即返し、実行は別タスクで走らせる
+        # Return the ACK (DECISION_ACCEPTED) immediately and run the execution in a separate task
         header = make_header(sender_id=self.machine_id, receiver_id=sender)
         ack = machine_agent_pb2.WorkOrderAck(
             task_id=wo.task_id,
@@ -206,23 +211,23 @@ class CapConstructionMachineAgent:
         return wrap_work_order_ack(header, ack)
 
     async def _run_work_order(self, wo: Any, sender: str) -> None:
-        """safety 層を並走させつつ deterministic / cognitive 実行を行い、終端 progress を送る。"""
+        """Run deterministic / cognitive execution while the safety layer runs alongside, then send the terminal progress."""
         abort = self._abort or asyncio.Event()
         safety_task = self._start_safety(abort, wo.task_id, sender)
         try:
-            # coordinator-actuated な skill (loader の充填等) は cognitive モードでも deterministic 実行:
-            # LLM に積込前の車体移動を挟ませない (固定 loader が徘徊するのを防ぐ)。
+            # Coordinator-actuated skills (e.g. loader filling) run deterministically even in cognitive mode:
+            # do not let the LLM insert pre-loading body movement (prevents a fixed loader from wandering).
             force_det = wo.skill in _COORDINATOR_ACTUATED_SKILLS
             if self._mode is MachineMode.COGNITIVE and not force_det:
                 result = await self._run_cognitive(wo, sender, abort)
             else:
                 if force_det:
-                    logger.info("[%s] skill '%s' を deterministic 実行 (coordinator-actuated, 車体移動なし)",
+                    logger.info("[%s] running skill '%s' deterministically (coordinator-actuated, no body movement)",
                                 self.machine_id, wo.skill)
                 result = await self._run_skill_deterministic(wo, abort)
         except asyncio.CancelledError:
             result = SkillResult(status=SkillStatus.CANCELLED, detail="work order cancelled")
-        except Exception as exc:  # noqa: BLE001 - 異常系
+        except Exception as exc:  # noqa: BLE001 - error path
             logger.exception("[%s] work order execution crashed", self.machine_id)
             result = SkillResult(status=SkillStatus.FAILED, detail=f"exception: {exc}")
         finally:
@@ -237,7 +242,7 @@ class CapConstructionMachineAgent:
             limits = self._registry.safety(self.machine_id) if self._registry else SafetyLimits()
 
             def _on_trip(trip: Any) -> None:
-                # safety trip を CAP イベントへ昇格: SafetyEvent (危険報告) + HandoverEvent (teleop 要求)。
+                # Promote a safety trip into CAP events: SafetyEvent (hazard report) + HandoverEvent (teleop request).
                 asyncio.create_task(self._emit_safety_handover(task_id, sender, trip))
 
             mon = SafetyMonitor(self._hal, self.machine_id, abort, limits=limits,
@@ -247,10 +252,11 @@ class CapConstructionMachineAgent:
             logger.exception("[%s] safety monitor failed to start", self.machine_id)
 
     async def _emit_safety_handover(self, task_id: str, sender: str, trip: Any) -> None:
-        """safety trip を CAP の SafetyEvent + HandoverEvent として Site へ報告する。
+        """Report a safety trip to the Site as a CAP SafetyEvent + HandoverEvent.
 
-        自律で復帰不能な安全事象 (geofence/slope/estop) なので、motion を止めた事実 (SafetyEvent) と
-        teleop への引き継ぎ要求 (HandoverEvent, operator_required) を上げる。
+        Because it is a safety event from which autonomous recovery is impossible
+        (geofence/slope/estop), we raise the fact that motion was stopped (SafetyEvent)
+        and a handover request to teleop (HandoverEvent, operator_required).
         """
         if self._client is None:
             return
@@ -304,17 +310,17 @@ class CapConstructionMachineAgent:
             self._hal, self.machine_id, self.skills, wo, abort,
             model=model, model_name=self._settings.machine_model, report_cb=report_cb,
             telemetry=self._telemetry,
-            # 共有キャンバスは dashboard をリレーに使う (Site が push, ここで GET)。
+            # The shared canvas uses the dashboard as a relay (Site pushes, we GET here).
             canvas_url=self._settings.dashboard_url,
-            # CAP 調整層クライアント: cognitive が予約/握手 tool で使う。
+            # CAP coordination-layer client: used by cognitive for the reservation/handshake tools.
             coord=self._coord,
-            # 経路生成は pangaea oracle のみ。無効/不可なら plan_path が失敗し、local planner へは切り替えない。
+            # Path planning is the pangaea oracle only. If disabled/unavailable, plan_path fails; we do not fall back to a local planner.
             plan_oracle=self._plan_oracle,
         )
 
     async def _emit_running(self, task_id: str, sender: str, ratio: float, summary: str) -> None:
-        # report_cb から fire-and-forget タスクとして起動されるため、send 失敗を自己ガードする
-        # (投げっぱなしタスクの例外は asyncio に消えアプリ logger に乗らない。_emit_safety_handover と同様)。
+        # Since this is launched as a fire-and-forget task from report_cb, guard against send failures ourselves
+        # (exceptions in a fire-and-forget task vanish into asyncio and never reach the app logger. Same as _emit_safety_handover).
         if self._client is None:
             return
         from cap.v0.core import events_pb2
@@ -325,15 +331,15 @@ class CapConstructionMachineAgent:
         )
         try:
             await self._client.send(wrap_progress_event(header, ev))
-        except Exception:  # noqa: BLE001 - 途中経過 progress の送信失敗は致命でない (本体 WorkOrder は継続)
+        except Exception:  # noqa: BLE001 - failing to send interim progress is not fatal (the main WorkOrder continues)
             logger.exception("[%s] running-progress emit failed (task=%s)", self.machine_id, task_id)
 
     async def _emit_progress(self, task_id: str, sender: str, result: SkillResult) -> None:
         if self._client is None:
             return
-        # ProgressEvent (events.proto) は state (TaskState enum) + summary を持つ。
-        # TaskState は common.proto で定義: TASK_STATE_SUCCEEDED / FAILED / CANCELLED 等。
-        # Phase 1 では FINAL 状態のみ送る。
+        # ProgressEvent (events.proto) carries state (TaskState enum) + summary.
+        # TaskState is defined in common.proto: TASK_STATE_SUCCEEDED / FAILED / CANCELLED, etc.
+        # In Phase 1, only the FINAL state is sent.
         from cap.v0.core import events_pb2
         header = make_header(sender_id=self.machine_id, receiver_id=sender)
         state_map = {
@@ -357,15 +363,15 @@ class CapConstructionMachineAgent:
 
     def _on_cancel_work_order(self, cancel: Any) -> None:
         logger.info("[%s] CancelWorkOrder: task=%s", self.machine_id, cancel.task_id)
-        # まず graceful に abort (skill / ReAct / safety が観測) → 続けて hard cancel
+        # First abort gracefully (observed by skill / ReAct / safety), then hard cancel
         if self._abort is not None:
             self._abort.set()
         if self._running_skill is not None and not self._running_skill.done():
             self._running_skill.cancel()
 
-    # ── 起動 / 停止 ──────────────────────────────────────────────────────
+    # ── startup / shutdown ──────────────────────────────────────────────
     async def run(self) -> None:
-        # boot-time contract 検証 (strict 配備なら ERROR で停止)
+        # boot-time contract validation (in a strict deployment, stop on ERROR)
         try:
             from cap_bench.contract import validate_or_raise
             if self._registry is not None:
@@ -374,7 +380,7 @@ class CapConstructionMachineAgent:
             if self._settings.validation_strict:
                 raise
             logger.exception("[%s] contract validation issue (non-strict: continuing)", self.machine_id)
-        # dashboard telemetry (cognitive 推論ログ配信)。CAP_DASHBOARD_URL 未設定なら no-op。
+        # dashboard telemetry (streams cognitive reasoning logs). No-op if CAP_DASHBOARD_URL is unset.
         from cap_bench.dashboard import TelemetrySink
         self._telemetry = TelemetrySink(self._settings.dashboard_url or None, self.machine_id, "machine")
         self._telemetry.start()
@@ -386,7 +392,7 @@ class CapConstructionMachineAgent:
             heartbeat_fn=self.build_heartbeat,
             on_frame=self.on_frame,
         )
-        # CAP 調整層: 共有資源の予約 + 他機との握手 (client.send で frame を上げ、on_frame で status/dialogue を受ける)
+        # CAP coordination layer: shared-resource reservation + handshake with other machines (raise frames via client.send, receive status/dialogue in on_frame)
         from cap_bench.coordination import MachineCoordinationClient
         self._coord = MachineCoordinationClient(self.machine_id, self.site_agent_id, self._client.send)
         logger.info(
@@ -403,7 +409,7 @@ class CapConstructionMachineAgent:
 
 
 def parse_common_args() -> tuple[str, str]:
-    """CLI 共通引数 (--server / --robot-id) を解析する。
+    """Parse the common CLI arguments (--server / --robot-id).
 
     Returns:
         (server_address, robot_id_override or "")
@@ -413,12 +419,12 @@ def parse_common_args() -> tuple[str, str]:
     parser.add_argument(
         "--server",
         default=os.environ.get("CAP_SERVER", "localhost:50051"),
-        help="Site Agent gRPC エンドポイント (env: CAP_SERVER)",
+        help="Site Agent gRPC endpoint (env: CAP_SERVER)",
     )
     parser.add_argument(
         "--robot-id",
         default="",
-        help="operasim 機体 ID を上書き (省略時は機種既定値)",
+        help="Override the operasim machine ID (defaults to the machine-type default if omitted)",
     )
     args = parser.parse_args()
     return args.server, args.robot_id

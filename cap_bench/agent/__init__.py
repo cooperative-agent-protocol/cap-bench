@@ -1,4 +1,4 @@
-"""自作 async ReAct ループ + 薄い Tool/Model 抽象 (生 Anthropic SDK, LangGraph 不使用)。"""
+"""Hand-rolled async ReAct loop + thin Tool/Model abstractions (raw Anthropic SDK, no LangGraph)."""
 
 from __future__ import annotations
 

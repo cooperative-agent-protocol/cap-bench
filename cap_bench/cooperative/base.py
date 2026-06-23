@@ -1,17 +1,19 @@
-"""CooperativeSkill — 複数機が協調する1スキルの抽象 (「スキル=1機専有」の固定観念を外す)。
+"""CooperativeSkill — an abstraction for one skill that several machines perform cooperatively (dropping the "skill = owned by one machine" assumption).
 
-単機スキル (skills/) は 1 機の HAL を駆動するが、現場には**本質的に複数機が必要で、開始/終了を
-参加機横断で判定すべき**作業がある (例: 掘削機が運搬車を満載にする積込 = loader+receiver の協調)。
-これを 1 級市民として持つ:
+A single-machine skill (skills/) drives one machine's HAL, but on site there are tasks
+that **inherently require multiple machines and whose start/end must be judged across the
+participating machines** (e.g. an excavator filling a carrier to capacity = a loader+receiver
+cooperation). We treat this as a first-class citizen:
 
-- `CooperativeSkillSpec` : 協調スキルの宣言 (name / roles=役割→機種 / runner=協調手順)。
-- `Coordinator`         : runner が使う Site の能力 (協調配置選択/dispatch/待機/観測)。Site の WorldModel を
-                          共有状態 (irvs の global blackboard 相当) とし、調停役として振る舞う。
-- `CoopResult`          : 協調実行の結果 (成功可否は**参加機横断の共同条件**で判定)。
+- `CooperativeSkillSpec` : declaration of a cooperative skill (name / roles=role->machine type / runner=cooperation procedure).
+- `Coordinator`         : the Site capabilities a runner uses (arrangement selection/dispatch/wait/observe). Treats the Site's
+                          WorldModel as shared state (equivalent to irvs's global blackboard) and acts as the arbiter.
+- `CoopResult`          : the result of cooperative execution (success is judged by a **joint condition across participating machines**).
 
-runner は Coordinator 経由で各ロールへ単機スキルを dispatch しつつ、共同 precondition (全機 ready) /
-協調実行 / 共同 postcondition (例: 満載) を判定する。Site (戦略 LLM) は run_cooperative_skill ツールで
-これを1つの高レベルプリミティブとして発動する (協調の機構は本抽象に隠蔽 = 再利用可能)。
+Via the Coordinator, the runner dispatches single-machine skills to each role while judging the
+joint precondition (all machines ready) / cooperative execution / joint postcondition (e.g. fully loaded).
+The Site (strategy LLM) triggers this as a single high-level primitive through the run_cooperative_skill
+tool (the cooperation mechanism is hidden inside this abstraction = reusable).
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class CoopResult:
-    """協調スキルの結果。success は参加機横断の共同条件 (例: 受け手満載) で判定する。"""
+    """Result of a cooperative skill. success is judged by a joint condition across participating machines (e.g. receiver fully loaded)."""
 
     success: bool
     detail: str
@@ -38,10 +40,10 @@ class CoopResult:
 
 @dataclass(frozen=True)
 class CooperativeSkillSpec:
-    """N 機協調スキルの宣言。
+    """Declaration of an N-machine cooperative skill.
 
-    roles: 役割名 → 要求機種/能力ヒント (例 {"loader": "excavator", "receiver": "dump_truck"})。
-    runner: async (Coordinator, bindings) -> CoopResult。bindings は役割名→machine_id の実束縛。
+    roles: role name -> required machine-type/capability hint (e.g. {"loader": "excavator", "receiver": "dump_truck"}).
+    runner: async (Coordinator, bindings) -> CoopResult. bindings is the actual binding of role name -> machine_id.
     """
 
     name: str
@@ -51,11 +53,12 @@ class CooperativeSkillSpec:
 
 
 class Coordinator:
-    """CooperativeSkill の runner が使う Site 能力の調停インタフェース。
+    """The arbitration interface to Site capabilities used by a CooperativeSkill's runner.
 
-    Site の WorldModel を共有状態 (irvs global blackboard 相当) とし、_site_tools の検証済み
-    プリミティブ (dispatch / wait_for_progress) を再利用し、協調配置はこの層で選ぶ。
-    _site_tools は本モジュールを遅延 import するため、ここでの import も __init__ 内に置き循環を避ける。
+    Treats the Site's WorldModel as shared state (equivalent to irvs's global blackboard),
+    reuses the validated primitives of _site_tools (dispatch / wait_for_progress), and chooses
+    the cooperative arrangement at this layer.
+    Since _site_tools lazily imports this module, the import here is also placed inside __init__ to avoid a cycle.
     """
 
     def __init__(self, ctx: Any) -> None:
@@ -63,10 +66,10 @@ class Coordinator:
         self._site = ctx.extra["site"]
         from cap_bench.site_agents import _site_tools as st
         self._st = st
-        # (resource_id, holder) -> reservation_id。**holder 込みのキー**にすることで、並行する
-        # carrier_worker タスクが同一 Coordinator を共有しても互いの rid を上書き/取り違え解放しない
-        # (resource_id だけのキーだと、後発 carrier の reserve が先発の rid を踏み、finally の release が
-        #  別 carrier の予約を解放してしまうバグがあった)。
+        # (resource_id, holder) -> reservation_id. By keying on **(resource_id, holder)**, concurrent
+        # carrier_worker tasks that share the same Coordinator never overwrite each other's rid or release
+        # the wrong one (with a resource_id-only key, a later carrier's reserve would clobber an earlier
+        # carrier's rid, and the finally-clause release would free a different carrier's reservation — a bug).
         self._held: dict[tuple[str, str], str] = {}
 
     # zx200 URDF FK + mst110cr bed geometry. The cooperative loading task uses
@@ -79,8 +82,9 @@ class Coordinator:
         math.radians(60.0), math.radians(120.0),
     )
     _BED_OFFSET_M = 2.4
-    # haul 不能ポーズ (積込点には着けるが排土へ抜けられない地形の袋小路) を強く後回しにする罰則。
-    # 他の全スコア項を支配する大きさにし、到達可能ポーズが必ず上位に来るようにする。
+    # Penalty that strongly deprioritises haul-impossible poses (a terrain dead end where you can
+    # reach the loading spot but cannot get out to the dump). Made large enough to dominate all
+    # other score terms so reachable poses always rank higher.
     _HAUL_UNREACHABLE_PENALTY = 2000.0
 
     def choose_loading_arrangement(
@@ -249,7 +253,7 @@ class Coordinator:
                 "x": float(m.x),
                 "y": float(m.y),
                 "r": obstacle_radius(mid),
-                # 他機 (loader 以外) は走行中に動くので haul 到達性判定からは除外する。
+                # Other machines (besides the loader) move while driving, so exclude them from the haul-reachability check.
                 "transient": mid != loader,
             })
         terrain = getattr(wm, "terrain", None)
@@ -268,7 +272,7 @@ class Coordinator:
                         "x": float(o["x"]),
                         "y": float(o["y"]),
                         "r": float(o.get("r", 1.0)),
-                        "transient": False,  # 地形 no-go は静的
+                        "transient": False,  # terrain no-go is static
                     })
                 except (KeyError, TypeError, ValueError):
                     continue
@@ -395,12 +399,13 @@ class Coordinator:
         return math.atan2(math.sin(a), math.cos(a))
 
     def measured_bed_geometry(self, loader: str, receiver: str) -> dict[str, float] | None:
-        """積込直前の両機の**実 pose** から、実際の荷台中心への swing 目標とリーチを計算する。
+        """From both machines' **actual poses** just before loading, compute the swing target and reach to the actual bed center.
 
-        choose_loading_arrangements は受け手の停車**目標**基準だが、実停車には goal 半径
-        (~0.75m) + yaw 誤差が乗り、計画値のままだと放土が荷台から横にずれる (run12 で実測)。
-        受け手中心から bed_facing 方向に _BED_OFFSET_M 進んだ点 = 実荷台中心を出し、
-        loader の swing 角・先端リーチ・荷台中心の世界座標を返す。pose 未追跡なら None。
+        choose_loading_arrangements is based on the receiver's **target** stop pose, but the actual
+        stop carries a goal radius (~0.75m) + yaw error, and using the planned values as-is makes the
+        dump land sideways off the bed (measured in run12). We compute the point _BED_OFFSET_M along the
+        bed_facing direction from the receiver center = the actual bed center, and return the loader's
+        swing angle, tip reach, and the bed center's world coordinates. None if pose is not tracked.
         """
         wm = self._site.world_model
         exc = wm.member(loader)
@@ -414,7 +419,7 @@ class Coordinator:
 
         yaw_e, yaw_r = _yaw(exc), _yaw(rec)
         bed_facing = float(getattr(profile_for(receiver), "loading_bed_facing_yaw_rad", math.pi))
-        bdir = yaw_r + bed_facing  # 受け手中心→荷台側 (配置選択時に loader へ向く規約) の世界方位
+        bdir = yaw_r + bed_facing  # world bearing from receiver center -> bed side (by convention, faces the loader at arrangement selection time)
         bx = float(rec.x) + self._BED_OFFSET_M * math.cos(bdir)
         by = float(rec.y) + self._BED_OFFSET_M * math.sin(bdir)
         bearing = math.atan2(by - float(exc.y), bx - float(exc.x))
@@ -435,7 +440,7 @@ class Coordinator:
                                 parameters: dict | None = None, timeout: float = 240.0,
                                 target_zone: str | None = None, source_zone: str | None = None,
                                 destination_zone: str | None = None) -> bool:
-        """machine に skill を dispatch し終端まで待つ。SUCCEEDED なら True。"""
+        """Dispatch skill to machine and wait until it terminates. True if SUCCEEDED."""
         args: dict[str, Any] = {"machine_id": machine, "skill": skill, "parameters": parameters or {}}
         if target_zone:
             args["target_zone"] = target_zone
@@ -451,12 +456,12 @@ class Coordinator:
         w = await self._st._wait_for_progress({"task_id": task_id, "timeout_sec": timeout}, self._ctx)
         return not w.is_error
 
-    # ── 平均場 (mean-field) の read-only 参照 ───────────────────────
+    # ── read-only access to the mean field ─────────────────────────
     def mean_field_snapshot(self) -> dict[str, Any] | None:
-        """Site (major player) が計算した最新 MeanFieldSnapshot を返す (price は進めない)。
+        """Return the latest MeanFieldSnapshot computed by the Site (major player) (does not advance the price).
 
-        concurrent コーディネータの best-response scorer が、現在の混雑 shadow price を
-        読んで carrier 割当を決めるのに使う。mean_field 無効/未計算なら None。
+        Used by the concurrent coordinator's best-response scorer to read the current congestion
+        shadow price and decide carrier assignment. None if mean_field is disabled/uncomputed.
         """
         mf = getattr(self._site, "mean_field", None)
         if mf is None:
@@ -467,17 +472,17 @@ class Coordinator:
             return None
 
     def best_response_w_ext(self) -> float:
-        """best-response scorer の externality 重み (price-aware assignment の A/B switch)。
+        """The best-response scorer's externality weight (A/B switch for price-aware assignment).
 
-        既定 1.0 (price-ON)。CAP_MEAN_FIELD_W_EXT=0 で price-OFF (混雑無視=最近傍/幾何最小に戻る)。
+        Default 1.0 (price-ON). CAP_MEAN_FIELD_W_EXT=0 makes it price-OFF (ignore congestion = fall back to nearest/geometric minimum).
         """
         settings = getattr(self._site, "_settings", None)
         return float(getattr(settings, "mean_field_best_response_w_ext", 1.0)) if settings else 1.0
 
     def distance_to_zone(self, mid: str, zone_id: str) -> float:
-        """機体の現在 pose からゾーン中心までの直線距離 [m] (scorer の route_len 近似)。
+        """Straight-line distance [m] from a machine's current pose to a zone center (the scorer's route_len approximation).
 
-        pose 未追跡なら inf。
+        inf if pose is not tracked.
         """
         z = self._site.world.get(zone_id)
         m = self.member(mid)
@@ -485,7 +490,7 @@ class Coordinator:
             return float("inf")
         return math.hypot(float(m.x) - z.center_xy[0], float(m.y) - z.center_xy[1])
 
-    # ── 共有状態 (WorldModel) の観測 ────────────────────────────────
+    # ── observing the shared state (WorldModel) ─────────────────────
     def member(self, mid: str) -> Any:
         return self._site.world_model.member(mid)
 
@@ -518,23 +523,23 @@ class Coordinator:
             return None
         return max(0.0, z.target_volume_m3 - z.moved_volume_m3)
 
-    # ── CAP 調整層: 共有資源の予約 (Site の ReservationManager を直接裁定) ──────
+    # ── CAP coordination layer: shared-resource reservation (arbitrated directly via the Site's ReservationManager) ──────
     def reserve(self, resource_id: str, holder: str) -> bool:
-        """共有の協調作業資源を holder のために予約する。GRANTED なら True。
+        """Reserve a shared cooperative-work resource for holder. True if GRANTED.
 
-        N 台運用で複数運搬車が同じ掘削エリアの協調配置へ殺到するのを防ぐ (1 台のみ GRANTED、他は DENIED)。
-        予約状態は共有キャンバスに載り、非保持者の経路計画が no-go として避ける。
+        Prevents multiple carriers from converging on the same excavation area's cooperative arrangement in N-machine operation (only one is GRANTED, the rest DENIED).
+        The reservation state is placed on the shared canvas, and non-holders' path planning avoids it as a no-go.
         """
         rm = getattr(self._site, "reservations", None)
         if rm is None:
-            return True  # 予約権威が無ければ素通り (後方互換)
+            return True  # if there is no reservation authority, pass through (backward compat)
         import time
         import uuid
 
         from cap.v0.core import events_pb2, site_agent_pb2
         rid = f"{holder}-{resource_id}-{uuid.uuid4().hex[:6]}"
-        # now を渡して RM の expiry 判定と権威ログ (t_wall) を wire 経路 (claude_site が now=time.time())
-        # と同一規約に揃える。skill 予約は requested_window 無し = expires_at None なので失効はしない。
+        # Pass now to align the RM's expiry judgment and authority log (t_wall) with the same convention as
+        # the wire path (where claude_site uses now=time.time()). A skill reservation has no requested_window = expires_at None, so it does not expire.
         st = rm.request(site_agent_pb2.ReservationRequest(
             reservation_id=rid, resource_id=resource_id, holder_id=holder, reason="cooperative_load"),
             now=time.time())
@@ -547,7 +552,7 @@ class Coordinator:
         rm = getattr(self._site, "reservations", None)
         if holder is not None:
             rid = self._held.pop((resource_id, holder), None)
-        else:  # 後方互換: holder 未指定ならこの資源で保持中の予約を一つ解放する
+        else:  # backward compat: if holder is unspecified, release one held reservation for this resource
             key = next((k for k in self._held if k[0] == resource_id), None)
             rid = self._held.pop(key, None) if key is not None else None
         if rm is None or rid is None:
@@ -560,11 +565,12 @@ class Coordinator:
 
     def handover_or_release(self, resource_id: str, sender: str, *,
                             now: float | None = None) -> bool:
-        """積込スロットの引継ぎ。``CAP_HANDOVER_MODE=routed`` なら、待機中の peer がいれば
-        検証済み typed Handover で sender→receiver に **atomic** 移譲する (本番 decentralised
-        サイクルで P4 primitive を発火させる; free window なし)。それ以外 (naive/既定、または待機者
-        なし) は通常 ``release`` (= release-then-reacquire; 受け手が自分の reserve ループで取り直す)。
-        移譲したら True、通常 release なら False。失敗時は安全に release へフォールバック。"""
+        """Hand over the loading slot. If ``CAP_HANDOVER_MODE=routed`` and a waiting peer exists,
+        transfer **atomically** from sender->receiver via a validated typed Handover (firing the P4
+        primitive in the production decentralised cycle; no free window). Otherwise (naive/default,
+        or no waiter) fall back to a normal ``release`` (= release-then-reacquire; the receiver
+        reacquires it in its own reserve loop). True if handed over, False on normal release.
+        On failure, safely fall back to release."""
         import os
         import time
         import uuid
@@ -585,13 +591,13 @@ class Coordinator:
                         and hm.complete(resource_id, now=_now)):
                     hm.cleanup(resource_id, now=_now)
                     self._held.pop((resource_id, sender), None)
-                    self._held[(resource_id, receiver)] = rid   # 受け手が保持者 (idempotent reserve で確認)
+                    self._held[(resource_id, receiver)] = rid   # the receiver is the holder (confirmed by an idempotent reserve)
                     return True
-                # initiate/ack/begin/complete が前提を満たさなければ通常 release に落とす
+                # if initiate/ack/begin/complete do not satisfy their preconditions, drop to a normal release
         self.release(resource_id, sender)
         return False
 
     def handover_log(self) -> list[dict[str, Any]]:
-        """配線した typed Handover の遷移ログ (witness/oracle 用; 未発火なら空)。"""
+        """Transition log of the wired typed Handover (for witness/oracle use; empty if it never fired)."""
         hm = getattr(self, "_handover_mgr", None)
         return hm.log() if hm is not None else []

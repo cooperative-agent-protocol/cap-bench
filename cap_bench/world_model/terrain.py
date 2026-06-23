@@ -1,13 +1,14 @@
-"""現場地形 (DEM) を WorldModel.terrain (ConfidenceGrid) に流し込むローダ。
+"""Loader that streams site terrain (DEM) into WorldModel.terrain (ConfidenceGrid).
 
-operasim は平地 + 外界センサ無しのため、勾配は sensing からは出ない。レガシー構想の
-「事前測量 per-site terrain grid」に倣い、ここで地形を与える:
-- 合成平面勾配 (デモ/テスト用): "slope:<deg>[:<heading_deg>]"
-- 高さマップファイル: .npy / .csv (2D height array)
-- "flat" / "" : 何もしない (平地)
+operasim is flat ground with no exteroceptive sensors, so slope does not come from sensing.
+Following the legacy idea of a "pre-surveyed per-site terrain grid", we supply the terrain here:
+- synthetic planar slope (for demos/tests): "slope:<deg>[:<heading_deg>]"
+- heightmap file: .npy / .csv (2D height array)
+- "flat" / "" : do nothing (flat ground)
 
-地形が入ると slope_between() が勾配を返し、pangaea の MuJoCo 動的成立性検証が発火する。
-将来は LiDAR fused terrain (ingest_observation) がこれに上書き/補完していく。
+Once terrain is loaded, slope_between() returns a gradient and pangaea's MuJoCo dynamic
+feasibility check fires. In the future, LiDAR fused terrain (ingest_observation) will overwrite/
+complement this.
 """
 
 from __future__ import annotations
@@ -26,16 +27,17 @@ logger = logging.getLogger(__name__)
 
 
 def ingest_terrain_dem(world_model: WorldModel, dem_json: str) -> int:
-    """OperaSim の TerrainDEMPublisher (ROS topic /terrain/dem) が publish する DEM JSON を
-    WorldModel.terrain (ConfidenceGrid) に取り込む。取り込んだセル数を返す。
+    """Ingest the DEM JSON published by OperaSim's TerrainDEMPublisher (ROS topic /terrain/dem)
+    into WorldModel.terrain (ConfidenceGrid). Returns the number of ingested cells.
 
-    これが「実世界(Unity)の地形を Play 時に自動受信する」本来の経路。Unity 側 (sensor-publishers
-    PR の Assets/Scripts/TerrainDEMPublisher.cs) が Terrain heightmap をグリッドサンプリングして
-    ドローン SfM 測量 DEM をシミュレートし、cap がこれを fuse して経路成立性検証に使う。
+    This is the intended path for "automatically receiving the real-world (Unity) terrain at Play
+    time". The Unity side (Assets/Scripts/TerrainDEMPublisher.cs in the sensor-publishers PR)
+    grid-samples the Terrain heightmap to simulate a drone SfM survey DEM, and cap fuses this to use
+    for route-feasibility checking.
 
-    JSON 形式: {"cells":[{"x":..,"y":..,"height_m":..}, ...], "cell_size_m": <m>, "cell_count": n}
-    (x,y は publisher が変換した ROS frame の水平座標、height_m が高さ)。セルの bbox からグリッドを
-    再構成して fill する。
+    JSON format: {"cells":[{"x":..,"y":..,"height_m":..}, ...], "cell_size_m": <m>, "cell_count": n}
+    (x,y are the horizontal coordinates in the ROS frame converted by the publisher, height_m is the
+    height). Reconstruct the grid from the cell bbox and fill it.
     """
     try:
         d = json.loads(dem_json) if isinstance(dem_json, str) else dem_json
@@ -65,11 +67,12 @@ def ingest_terrain_dem(world_model: WorldModel, dem_json: str) -> int:
 
 
 def _read_dem_meta(path: str) -> dict[str, float]:
-    """DEM ファイルの sidecar `<base>.meta` (key=value) を読む。
+    """Read the DEM file's sidecar `<base>.meta` (key=value).
 
-    Unity の ExportTerrainDEM.cs が書き出す cell_size / origin_x / origin_z 等を拾い、
-    実標高 DEM を geometric に正しい解像度・原点で grid に載せる。無ければ空 dict。
-    座標は Unity (x,z) 水平面 → cap (x,y) 水平面、Unity y(上) → cap 高さ にマップ。
+    Picks up cell_size / origin_x / origin_z etc. written by Unity's ExportTerrainDEM.cs and places
+    the real-elevation DEM into the grid at the geometrically correct resolution/origin. Empty dict
+    if absent. Coordinates map Unity (x,z) horizontal plane -> cap (x,y) horizontal plane, and
+    Unity y (up) -> cap height.
     """
     base = os.path.splitext(path)[0]
     meta_path = base + ".meta"
@@ -92,7 +95,7 @@ def _read_dem_meta(path: str) -> dict[str, float]:
 
 def fill_plane_slope(grid: ConfidenceGrid, slope_deg: float, heading_deg: float = 0.0,
                      conf: float = 1.0) -> None:
-    """grid 全体を、heading 方向に slope_deg で傾いた平面の高さで埋める。"""
+    """Fill the entire grid with the height of a plane tilted by slope_deg in the heading direction."""
     ys, xs = np.mgrid[0:grid.rows, 0:grid.cols]
     wx = grid.origin_xy[0] + xs * grid.cell_size_m
     wy = grid.origin_xy[1] + ys * grid.cell_size_m
@@ -103,7 +106,7 @@ def fill_plane_slope(grid: ConfidenceGrid, slope_deg: float, heading_deg: float 
 
 def fill_from_array(grid: ConfidenceGrid, heights: np.ndarray, *,
                     origin_xy: tuple[float, float] | None = None, cell_size_m: float | None = None) -> None:
-    """2D 高さ配列 (rows, cols) を grid に流し込む。"""
+    """Stream a 2D height array (rows, cols) into the grid."""
     arr = np.asarray(heights, dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"heightmap must be 2D, got shape {arr.shape}")
@@ -117,11 +120,14 @@ def fill_from_array(grid: ConfidenceGrid, heights: np.ndarray, *,
 
 
 def _smooth_to_scale(a: np.ndarray, cell: float, eval_scale_m: float) -> np.ndarray:
-    """高さ場を ~eval_scale_m の窓で箱平均し、斜度を**車体スケールの持続勾配**で測れるようにする。
+    """Box-average the height field over a ~eval_scale_m window so that slope is measured as a
+    **sustained gradient at the vehicle scale**.
 
-    DEM セル (0.5m) 単位の生勾配は、車体下の微地形 (0.3m の段差で central-diff ~30deg) を急斜面と
-    誤検出する。車体長 (~3-4m) の窓で平滑化してから勾配を取れば、車体が乗り越えられる微小な凹凸は
-    平され、構造的に走行不能な持続勾配だけが残る。numpy のみの分離可能移動平均 (端は edge padding)。
+    The raw gradient at DEM-cell granularity (0.5m) misdetects micro-terrain under the vehicle (a
+    0.3m step gives central-diff ~30deg) as a steep slope. If we smooth over a window the length of
+    the vehicle (~3-4m) before taking the gradient, the small bumps the vehicle can drive over are
+    flattened out, leaving only the structurally undrivable sustained gradients. Separable moving
+    average using numpy only (edges use edge padding).
     """
     k = max(1, int(round(float(eval_scale_m) / max(1e-6, float(cell)))))
     if k % 2 == 0:
@@ -147,11 +153,12 @@ def slope_no_go_obstacles(
     max_obstacles: int = 512,
     eval_scale_m: float = 3.0,
 ) -> list[dict[str, float | str]]:
-    """DEM の急傾斜セルを pangaea 用 no-go 円障害物へ粗視化する。
+    """Coarsen the steep DEM cells into no-go circle obstacles for pangaea.
 
-    pangaea の in-process A* は高さ場そのものを読まないため、Unity 実世界 DEM の急傾斜を
-    共有キャンバスの障害物として渡す。セル単位で渡すと過密なので tile_size_m ごとにまとめる。
-    斜度は eval_scale_m (車体スケール) に平滑化した高さ場で測る (= 微地形を no-go と誤検出しない)。
+    pangaea's in-process A* does not read the height field itself, so the steep slopes of the Unity
+    real-world DEM are passed as obstacles on the shared canvas. Passing them per cell would be too
+    dense, so they are aggregated per tile_size_m. Slope is measured on the height field smoothed to
+    eval_scale_m (vehicle scale) (= so micro-terrain is not misdetected as no-go).
     """
     h = np.asarray(grid.height, dtype=np.float32)
     if h.ndim != 2 or h.size == 0:
@@ -202,9 +209,9 @@ def slope_no_go_obstacles(
 
 
 def load_site_terrain(world_model: WorldModel, spec: str) -> bool:
-    """spec に従って world_model.terrain を populate する。読み込んだら True。
+    """Populate world_model.terrain according to spec. Returns True if something was loaded.
 
-    spec 例: "" / "flat" (何もしない) | "slope:20" | "slope:20:90" | "/path/dem.npy" | ".../dem.csv"
+    spec examples: "" / "flat" (do nothing) | "slope:20" | "slope:20:90" | "/path/dem.npy" | ".../dem.csv"
     """
     if not spec or spec.strip().lower() == "flat":
         return False
@@ -221,7 +228,7 @@ def load_site_terrain(world_model: WorldModel, spec: str) -> bool:
             return True
         if spec.endswith((".npy", ".csv")):
             arr = np.load(spec) if spec.endswith(".npy") else np.loadtxt(spec, delimiter=",")
-            meta = _read_dem_meta(spec)  # Unity export の cell_size / origin (あれば実スケール反映)
+            meta = _read_dem_meta(spec)  # Unity export's cell_size / origin (apply real scale if present)
             cell = meta.get("cell_size")
             origin = ((meta["origin_x"], meta["origin_z"])
                       if "origin_x" in meta and "origin_z" in meta else None)

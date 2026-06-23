@@ -1,7 +1,7 @@
-"""ConfidenceGrid — 信頼度加重の 2D 高さグリッド (terrain fusion の seam)。
+"""ConfidenceGrid — a confidence-weighted 2D height grid (the seam of terrain fusion).
 
-CAP WorldDelta.terrain (ConfidenceCell 群) の Python 側表現。スライスでは未使用だが、
-perception の ObservedHeight を fuse する受け皿として用意 (次段で viz の terrain 描画へ)。
+The Python-side representation of CAP WorldDelta.terrain (a set of ConfidenceCells). Unused in
+this slice, but provided as a receptacle for fusing perception's ObservedHeight (feeding viz terrain rendering in a later stage).
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ class ConfidenceGrid:
         return None
 
     def upsert(self, x: float, y: float, h: float, conf: float = 1.0) -> bool:
-        """信頼度加重平均で height を更新。grid 外なら False。"""
+        """Update height with a confidence-weighted average. False if outside the grid."""
         cell = self.world_to_cell(x, y)
         if cell is None:
             return False
@@ -57,11 +57,12 @@ class ConfidenceGrid:
         return None if np.isnan(h) else float(h)
 
     def slope_between(self, a: tuple[float, float], b: tuple[float, float], samples: int | None = None) -> float:
-        """線分 a→b 上をサンプルし、隣接サンプル間の最大勾配 [deg] を返す。
+        """Sample along the segment a -> b and return the maximum slope between adjacent samples [deg].
 
-        既知セルが 2 点未満なら 0 (地形不明 → 平地扱い)。pangaea MuJoCo 成立性検証へ
-        渡す「経路上の最悪勾配」の推定に使う。サンプル間隔は cell サイズに合わせる
-        (高さがセル単位で量子化されているため、細かすぎると勾配を過大評価する)。
+        Returns 0 if fewer than 2 known cells (terrain unknown -> treated as flat). Used to estimate
+        the "worst slope along the route" passed to pangaea's MuJoCo feasibility check. The sampling
+        interval matches the cell size (since height is quantized per cell, too fine a spacing
+        overestimates the slope).
         """
         import math
         total = math.hypot(b[0] - a[0], b[1] - a[1])
@@ -83,11 +84,11 @@ class ConfidenceGrid:
         return worst
 
     def worst_slope_along(self, waypoints: list[tuple[float, float]]) -> float:
-        """経路 (waypoints) 全体の最悪勾配 [deg] = 各区間 slope_between の最大。
+        """Worst slope over the whole route (waypoints) [deg] = the max of slope_between for each segment.
 
-        start→goal の直線だけでなく、計画経路が迂回して通る途中の急斜面も捉える
-        (MuJoCo 成立性検証を「全経路の最悪点」で行うため)。均一勾配 DEM では
-        slope_between(start,goal) と一致するが、非均一 DEM で差が出る。
+        Captures not only the straight line start -> goal but also steep slopes the planned detour route
+        passes through (so the MuJoCo feasibility check uses the "worst point over the whole route").
+        On a uniform-slope DEM it matches slope_between(start,goal), but differs on a non-uniform DEM.
         """
         if len(waypoints) < 2:
             return 0.0
@@ -97,7 +98,7 @@ class ConfidenceGrid:
         return worst
 
     def occupied_cells(self) -> list[tuple[float, float, float]]:
-        """(x, y, height) のリスト (既知セルのみ) を返す。viz の terrain 描画用。"""
+        """Return a list of (x, y, height) (known cells only). For viz terrain rendering."""
         out: list[tuple[float, float, float]] = []
         ys, xs = np.where(~np.isnan(self.height))
         for r, c in zip(ys.tolist(), xs.tolist(), strict=False):

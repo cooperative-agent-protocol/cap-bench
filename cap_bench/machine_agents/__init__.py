@@ -1,1 +1,1 @@
-"""CAP Machine Agent 実装 (機種別)。"""
+"""CAP Machine Agent implementations (per machine type)."""

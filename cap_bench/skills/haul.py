@@ -1,17 +1,18 @@
-"""construction.haul スキル (mst110cr 等の運搬車) — 単機の運搬サイクル合成スキル。
+"""construction.haul skill (carriers such as mst110cr) — single-machine haul-cycle composite skill.
 
-合成スキル: move(source=積込地点) → 積込待機 → move(dest=排土地点) → **dest で排土(dump)**。
-各サブステップは execute_move / execute_dump を再利用する。
+Composite skill: move(source=loading point) -> wait for loading -> move(dest=dump point) -> **dump at dest**.
+Each substep reuses execute_move / execute_dump.
 
-**重要**: 排土は必ず `dest` で行う。`source` は積込地点で省略可 (既に積込済みのトラックを排土する
-だけなら source を渡さず dest=排土ゾーンのみ指定する。あるいは move→dump を別々に dispatch する)。
-source と dest を取り違えると**別地点で排土**してしまうので注意 (協調積込後の排土は move→dump 推奨)。
+**Important**: dumping always happens at `dest`. `source` is the loading point and may be omitted (to
+just dump an already-loaded truck, omit source and specify only dest=dump zone. Alternatively, dispatch
+move -> dump separately). Beware that swapping source and dest will **dump at the wrong location**
+(for dumping after cooperative loading, move -> dump is recommended).
 
 params:
-- source_waypoints: pangaea plan_path が返した積込地点までの経路 (**任意**。省略時は移動せず積込待機のみ)
-- dest_waypoints: pangaea plan_path が返した排土地点までの経路 (**ここで排土する**)
-- load_dwell_sec (default 2.0): 積込待機 (他機の excavate を想定)
-- tilt_target_rad / dwell_sec: dump へ委譲
+- source_waypoints: route to the loading point returned by pangaea plan_path (**optional**. If omitted, no travel — loading wait only)
+- dest_waypoints: route to the dump point returned by pangaea plan_path (**dumping happens here**)
+- load_dwell_sec (default 2.0): loading wait (assumes another machine's excavate)
+- tilt_target_rad / dwell_sec: delegated to dump
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ async def execute_haul(
     dump_joint: str = JointName.VESSEL_PIN.value,
     abort: asyncio.Event | None = None,
 ) -> SkillResult:
-    # 1. 積込地点へ移動
+    # 1. Move to the loading point
     if "source_waypoints" in params or "source_x" in params:
         if "source_waypoints" not in params:
             return SkillResult(
@@ -64,12 +65,12 @@ async def execute_haul(
         if res.status is not SkillStatus.SUCCEEDED:
             return SkillResult(status=res.status, detail=f"haul: move-to-source failed: {res.detail}")
 
-    # 2. 積込待機 (他機が excavate して荷を積む想定)
+    # 2. Loading wait (assumes another machine excavates and loads)
     if abort is not None and abort.is_set():
         return SkillResult(status=SkillStatus.CANCELLED, detail="haul aborted before loading")
     await asyncio.sleep(float(params.get("load_dwell_sec", 2.0)))
 
-    # 3. 排土地点へ移動
+    # 3. Move to the dump point
     if "dest_waypoints" in params or "dest_x" in params:
         if "dest_waypoints" not in params:
             return SkillResult(
@@ -81,12 +82,12 @@ async def execute_haul(
         if res.status is not SkillStatus.SUCCEEDED:
             return SkillResult(status=res.status, detail=f"haul: move-to-dest failed: {res.detail}")
 
-    # 4. 排土
+    # 4. Dump
     res = await execute_dump(hal, joint_name=dump_joint, parameters=params)
     if res.status is not SkillStatus.SUCCEEDED:
         return SkillResult(status=res.status, detail=f"haul: dump failed: {res.detail}")
 
-    return SkillResult(status=SkillStatus.SUCCEEDED, detail="haul cycle complete (move→load→move→dump)")
+    return SkillResult(status=SkillStatus.SUCCEEDED, detail="haul cycle complete (move->load->move->dump)")
 
 
 def make_haul_skill(dump_joint: str = JointName.VESSEL_PIN.value) -> ScriptedSkill:

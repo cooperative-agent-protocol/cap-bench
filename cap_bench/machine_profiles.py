@@ -22,21 +22,22 @@ class MachineProfile:
     # carrier beds face the loader when the machine's rear side points at it.
     loading_bed_facing_yaw_rad: float = math.pi
 
-    # ── 機械能力 (mean-field best-response scorer の機種ヘテロ性パラメータ) ──
-    # 全体効率を「数式的に」評価するために、各機の静的な能力差をここに持つ。
-    #   excavator: bucket_volume_m3 (1 すくい) と dig_rate_m3_per_min (積込スループット) で
-    #     ローダーの「掘削効率」を表す → scorer の task_cost (積込時間) と value (throughput)。
-    #   全機: nominal_speed_mps (公称走行速度) → scorer の local_cost (走行時間化)。
-    # 運搬車の積載量は実行時に world model (payload_capacity_m3, CAP_TRUCK_CAPACITY_M3) を優先。
+    # ── Machine capabilities (machine-type heterogeneity parameters for the mean-field best-response scorer) ──
+    # To evaluate overall efficiency "mathematically", each machine's static capability differences live here.
+    #   excavator: bucket_volume_m3 (one scoop) and dig_rate_m3_per_min (loading throughput)
+    #     represent the loader's "excavation efficiency" -> scorer's task_cost (loading time) and value (throughput).
+    #   all machines: nominal_speed_mps (nominal travel speed) -> scorer's local_cost (converted to travel time).
+    # The carrier's payload capacity prefers the world model at runtime (payload_capacity_m3, CAP_TRUCK_CAPACITY_M3).
     bucket_volume_m3: float = 0.0
     dig_rate_m3_per_min: float = 0.0
     nominal_speed_mps: float = 1.0
 
-    # 走行制御の yaw 補正 [rad]。Unity プレハブが /<id>/base_link/pose を機体の真の前方軸とずれた
-    # 向きで publish する機体 (例 ic120: 約 +0.4rad のフレームずれで pure-pursuit が斜行) のための
-    # cap 側補正。既定 0.0 = 無補正 (健全な機体は不変)。実値は直進診断で実測し、env
-    # CAP_<ID>_DRIVE_YAW_OFFSET_RAD でも上書きできる。制御 pose 読取 (move._read_pose) にのみ適用し、
-    # 融合 world pose (可視化) には適用しない (Unity 真値をそのまま表示するため)。
+    # yaw correction for drive control [rad]. A cap-side correction for machines whose Unity prefab
+    # publishes /<id>/base_link/pose in an orientation offset from the body's true forward axis
+    # (e.g. ic120: about a +0.4rad frame offset makes pure-pursuit veer). Default 0.0 = no correction
+    # (healthy machines are unchanged). The actual value is measured via a straight-line diagnostic and
+    # can also be overridden by env CAP_<ID>_DRIVE_YAW_OFFSET_RAD. Applied only to control pose reads
+    # (move._read_pose), not to the fused world pose (visualization), so Unity ground truth is shown as-is.
     drive_yaw_offset_rad: float = 0.0
 
     @property
@@ -65,7 +66,7 @@ _PROFILES: dict[str, MachineProfile] = {
         machine_type=MachineType.EXCAVATOR,
         joint_names=EXCAVATOR_JOINTS,
         dump_joint=JointName.BUCKET.value,
-        # ~20t クラス。大バケット・高掘削レートだが車体が重く走行は遅い (履帯 wedge も出やすい)。
+        # ~20t class. Large bucket and high dig rate, but the body is heavy so it travels slowly (track wedging is also more likely).
         bucket_volume_m3=0.8,
         dig_rate_m3_per_min=4.0,
         nominal_speed_mps=1.0,
@@ -76,7 +77,7 @@ _PROFILES: dict[str, MachineProfile] = {
         machine_type=MachineType.EXCAVATOR,
         joint_names=EXCAVATOR_JOINTS,
         dump_joint=JointName.BUCKET.value,
-        # ~12t クラス。バケット小・掘削レートやや低いが軽快。
+        # ~12t class. Small bucket and slightly lower dig rate, but nimble.
         bucket_volume_m3=0.5,
         dig_rate_m3_per_min=2.8,
         nominal_speed_mps=1.15,
@@ -101,7 +102,7 @@ _PROFILES: dict[str, MachineProfile] = {
         # dump volume only after the carrier is tracked inside the dump area.
         dump_feedback_required=False,
         default_payload_capacity_m3=3.0,
-        # 大型クローラキャリア。積載量大・走行はやや速い。
+        # Large crawler carrier. Large payload capacity and travels somewhat fast.
         nominal_speed_mps=1.45,
     ),
     MachineId.C30R.value: MachineProfile(
@@ -114,7 +115,7 @@ _PROFILES: dict[str, MachineProfile] = {
         # /c30r/joint_states publisher, so dump is command-verified open-loop.
         dump_feedback_required=False,
         default_payload_capacity_m3=3.0,
-        # 小型クローラキャリア。小回りは利くが積載量・速度は控えめ。
+        # Small crawler carrier. Maneuverable, but modest in payload capacity and speed.
         nominal_speed_mps=1.1,
     ),
 }

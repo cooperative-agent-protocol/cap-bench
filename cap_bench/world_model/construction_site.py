@@ -1,8 +1,8 @@
-"""現場のゾーン (掘削エリア・運搬経路・排土エリア) と残量を管理する簡易データモデル。
+"""Simple data model that manages the site zones (dig area, haul route, dump area) and remaining volume.
 
-Phase 1 ではほぼ placeholder。Phase 2 で zone 内の体積トラッキング・到達判定に使う。
-CAP の WorkOrder.target_zone / source_zone / destination_zone は GeoZoneRef
-(`zone_id` を持つ参照) なので、ここで `zone_id → Zone (実体)` を解決する。
+In Phase 1 this is mostly a placeholder. In Phase 2 it is used for in-zone volume tracking and
+reach detection. CAP's WorkOrder.target_zone / source_zone / destination_zone are GeoZoneRefs
+(references holding a `zone_id`), so this resolves `zone_id -> Zone (the entity)`.
 """
 
 from __future__ import annotations
@@ -14,10 +14,10 @@ from dataclasses import dataclass, field
 
 
 class ZoneType(enum.Enum):
-    EXCAVATION = "EXCAVATION"   # 掘削対象
-    DUMP = "DUMP"               # 排土地点
-    DUMP_POINT = "DUMP_POINT"   # ダンプ単位ポイント
-    STAGING = "STAGING"         # 待機点
+    EXCAVATION = "EXCAVATION"   # dig target
+    DUMP = "DUMP"               # dump location
+    DUMP_POINT = "DUMP_POINT"   # per-dump point
+    STAGING = "STAGING"         # staging point
     UNSPECIFIED = "UNSPECIFIED"
 
 
@@ -28,17 +28,17 @@ class Zone:
     center_xy: tuple[float, float]
     radius_m: float = 2.0
     boundary_xy: list[tuple[float, float]] = field(default_factory=list)
-    target_volume_m3: float = 0.0  # 掘削/排土の目標量
-    moved_volume_m3: float = 0.0   # 達成量 (skill 進行で増減)
+    target_volume_m3: float = 0.0  # target volume for dig/dump
+    moved_volume_m3: float = 0.0   # achieved volume (increases/decreases as the skill progresses)
 
     def remaining_m3(self) -> float:
-        """目標までの残量 (target 未設定なら 0)。"""
+        """Remaining volume to the target (0 if target is unset)."""
         if self.target_volume_m3 <= 0.0:
             return 0.0
         return max(0.0, self.target_volume_m3 - self.moved_volume_m3)
 
     def contains(self, x: float, y: float) -> bool:
-        """(x,y) がこのゾーン内か。到達判定・占有判定に使う。"""
+        """Whether (x,y) is inside this zone. Used for reach detection / occupancy detection."""
         if len(self.boundary_xy) >= 3:
             return _point_in_polygon(float(x), float(y), self.boundary_xy)
         dx, dy = x - self.center_xy[0], y - self.center_xy[1]
@@ -85,7 +85,7 @@ def _centroid(points: list[tuple[float, float]]) -> tuple[float, float]:
 
 @dataclass
 class ConstructionSite:
-    """現場のゾーン定義 + 体積トラッキング。掘削/排土サイクルの空間設定の SSoT。"""
+    """Site zone definitions + volume tracking. The SSoT for the spatial setup of the dig/dump cycle."""
 
     zones: dict[str, Zone] = field(default_factory=dict)
 
@@ -99,7 +99,7 @@ class ConstructionSite:
         return [z for z in self.zones.values() if z.zone_type is zone_type]
 
     def zone_at(self, x: float, y: float, zone_type: ZoneType | None = None) -> Zone | None:
-        """(x,y) を含むゾーンを返す (type 指定可)。複数該当時は最初の一致。"""
+        """Return the zone containing (x,y) (type can be specified). On multiple matches, the first one."""
         for z in self.zones.values():
             if zone_type is not None and z.zone_type is not zone_type:
                 continue
@@ -109,7 +109,7 @@ class ConstructionSite:
 
     @classmethod
     def default_phase1(cls) -> ConstructionSite:
-        """Legacy test/sample fixture: 1 つの dump zone のみ。"""
+        """Legacy test/sample fixture: a single dump zone only."""
         site = cls()
         site.register(Zone("dump-A", ZoneType.DUMP, (5.0, 0.0), 2.0))
         return site
@@ -125,7 +125,7 @@ class ConstructionSite:
 
     @classmethod
     def from_zone_dicts(cls, items: list[dict]) -> ConstructionSite:
-        """[{zone_id,type,center/radius_m or boundary/corners, target_volume_m3?}, ...] から構築。"""
+        """Build from [{zone_id,type,center/radius_m or boundary/corners, target_volume_m3?}, ...]."""
         site = cls()
         for it in items:
             boundary = _boundary_from(it.get("boundary", it.get("corners", it.get("polygon"))))
@@ -154,7 +154,7 @@ class ConstructionSite:
 
     @classmethod
     def from_env(cls, env: dict | None = None) -> ConstructionSite:
-        """CAP_SITE_ZONES (インライン JSON list か *.json パス) があれば採用、無ければ空の現場。"""
+        """Use CAP_SITE_ZONES (an inline JSON list or a *.json path) if present, otherwise an empty site."""
         import json
         import os
         env = env if env is not None else dict(os.environ)
@@ -169,7 +169,7 @@ class ConstructionSite:
                 if isinstance(data, list):
                     return cls.from_zone_dicts(data)
                 logging.getLogger(__name__).warning("[site] CAP_SITE_ZONES ignored: expected a JSON list.")
-            except Exception:  # noqa: BLE001 - 不正な設定でも暗黙ゾーンは作らない
+            except Exception:  # noqa: BLE001 - do not create implicit zones even on invalid config
                 logging.getLogger(__name__).warning("[site] CAP_SITE_ZONES ignored: invalid zone definition.",
                                                     exc_info=True)
         return cls()

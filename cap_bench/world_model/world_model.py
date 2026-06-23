@@ -1,10 +1,11 @@
-"""権威 WorldModel + センサーフュージョン。
+"""Authoritative WorldModel + sensor fusion.
 
-Site Agent が 1 つ所有する。各機体の pose (operasim から HAL 経由で取得) と計画経路、
-合成点群を統合し、`to_viz_dict()` で fusion_viz(:8101) へ送る JSON 契約を生成する。
-terrain/obstacle 統合 (ingest_observation) は CAP WorldDelta に対応する seam。
+Owned (one instance) by the Site Agent. Integrates each machine's pose (obtained from
+operasim via the HAL), planned paths, and synthesized point clouds, and via `to_viz_dict()`
+generates the JSON contract sent to fusion_viz(:8101).
+terrain/obstacle integration (ingest_observation) is the seam corresponding to the CAP WorldDelta.
 
-`construction_site.ConstructionSite` (論理ゾーン層) を `site` として合成する。
+Composes `construction_site.ConstructionSite` (the logical zone layer) as `site`.
 """
 
 from __future__ import annotations
@@ -35,17 +36,17 @@ class FleetMemberState:
     phase: str = ""
     machine_type: str = ""
     joints: dict[str, float] = field(default_factory=dict)
-    path: list[tuple[float, float]] = field(default_factory=list)   # 計画経路 (x,y)
-    selected_goal_xy: tuple[float, float] | None = None  # Machine が選んだ最終停車/作業姿勢の中心点
-    requested_goal_xy: tuple[float, float] | None = None  # Site/WorkOrder が示した意味的目標中心
-    goal_zone_id: str = ""              # 対応する作業エリア id (あれば)
-    path_feasible: bool | None = None   # pangaea MuJoCo 動的成立性 (None=未検証)
-    path_slope_deg: float | None = None  # 経路上の最悪勾配
-    cloud: list[tuple[float, float, float]] = field(default_factory=list)  # 合成点群 (x,y,z)
-    payload_m3: float = 0.0             # 現在積載量 (掘削⇄排土サイクルの論理土量)
-    payload_capacity_m3: float = 0.0   # 荷台容量 (0=無制限/非運搬車)
+    path: list[tuple[float, float]] = field(default_factory=list)   # planned path (x,y)
+    selected_goal_xy: tuple[float, float] | None = None  # center point of the final stop/work pose chosen by the Machine
+    requested_goal_xy: tuple[float, float] | None = None  # semantic target center indicated by the Site/WorkOrder
+    goal_zone_id: str = ""              # corresponding work-area id (if any)
+    path_feasible: bool | None = None   # pangaea MuJoCo dynamic feasibility (None=not verified)
+    path_slope_deg: float | None = None  # worst slope along the path
+    cloud: list[tuple[float, float, float]] = field(default_factory=list)  # synthesized point cloud (x,y,z)
+    payload_m3: float = 0.0             # current load (logical soil volume of the excavate<->dump cycle)
+    payload_capacity_m3: float = 0.0   # vessel capacity (0=unlimited/non-carrier)
     label: str = ""
-    has_pose: bool = False              # 一度でも実 pose を ingest したか (world フレームでは原点近傍も正当な位置なので、座標値でなくこのフラグで追跡有無を判定する)
+    has_pose: bool = False              # whether a real pose has ever been ingested (in the world frame, near-origin is also a valid position, so track presence by this flag rather than coordinate values)
 
 
 @dataclass
@@ -55,27 +56,27 @@ class WorldModel:
     terrain: ConfidenceGrid = field(default_factory=ConfidenceGrid)
     visible_zone_ids: set[str] = field(default_factory=set)
     version_seq: int = 0
-    terrain_version: int = 0  # 地形 DEM 更新で bump (viz が再送判断に使える)
+    terrain_version: int = 0  # bumped on terrain DEM update (viz can use it to decide on re-sending)
     _dirty: bool = False
 
-    # ── fleet 更新 ──────────────────────────────────────────────────
+    # ── fleet update ──────────────────────────────────────────────────
     def member(self, machine_id: str) -> FleetMemberState:
         if machine_id not in self.fleet:
             self.fleet[machine_id] = FleetMemberState(machine_id=machine_id, label=machine_id)
         return self.fleet[machine_id]
 
-    # ── 論理土工 (abstract earthwork): sim は土搬送を物理転送しないので状態で管理 ──
-    # 掘削/積込/排土の「土量」を WorldModel が単一の真実として追跡する。Site が
-    # スキル完了 (ProgressEvent) を観測してこれらを呼び、2 層 LLM が payload/進捗で判断する。
+    # ── abstract earthwork: the sim does not physically transfer soil, so manage it as state ──
+    # The WorldModel tracks the "soil volume" of excavation/loading/dumping as the single source of truth.
+    # The Site observes skill completion (ProgressEvent) and calls these, and the 2-layer LLM judges by payload/progress.
     def record_excavation(self, zone_id: str, vol_m3: float) -> None:
-        """掘削ゾーンから vol_m3 掘った、を記録 (掘削量の累積)。"""
+        """Record that vol_m3 was excavated from the excavation zone (cumulative excavated volume)."""
         z = self.site.get(zone_id)
         if z is not None:
             z.moved_volume_m3 += max(0.0, float(vol_m3))
         self._bump()
 
     def load_truck(self, truck_id: str, vol_m3: float) -> float:
-        """運搬車へ vol_m3 積む (容量で clamp)。実際に積めた量を返す。"""
+        """Load vol_m3 onto the carrier (clamped by capacity). Returns the amount actually loaded."""
         m = self.member(truck_id)
         cap = m.payload_capacity_m3 if m.payload_capacity_m3 > 0 else float("inf")
         loaded = max(0.0, min(float(vol_m3), cap - m.payload_m3))
@@ -85,13 +86,14 @@ class WorldModel:
 
     def dump_truck(self, truck_id: str, zone_id: str, *,
                    require_in_zone: bool = True, zone_tol_m: float = 3.0) -> float:
-        """運搬車の積載を排土ゾーンへ降ろす。降ろした量を返し payload を 0 に。
+        """Unload the carrier's payload into the dump zone. Returns the amount dumped and sets payload to 0.
 
-        require_in_zone=True のとき、トラックの**実 pose が排土ゾーン付近に在ること**を検証してから
-        計上する。ゾーン外で呼ばれた場合 (= 別地点で誤って vessel を傾けた等) は**計上せず 0 を返し
-        payload も維持**する (open-loop 会計が実位置と無関係に「指定排土ゾーンへ排土」と誤計上するのを防ぐ。
-        トラックは「積載済み」のまま残り、正しくゾーンへ移動して再 dump すればリカバリできる)。
-        pose 未追跡 (has_pose=False) のときは検証不能なので従来どおり計上する。
+        When require_in_zone=True, account only after verifying that the truck's **real pose is near the dump zone**.
+        If called outside the zone (= e.g. the vessel was mistakenly tilted at a different location), **do not account,
+        return 0, and keep the payload** (this prevents open-loop accounting from falsely recording "dumped at the specified
+        dump zone" regardless of the real position. The truck remains "loaded" and can recover by moving to the correct zone
+        and dumping again).
+        When the pose is not tracked (has_pose=False), verification is impossible, so account as before.
         """
         m = self.member(truck_id)
         z = self.site.get(zone_id)
@@ -99,9 +101,9 @@ class WorldModel:
             dist = math.hypot(m.x - z.center_xy[0], m.y - z.center_xy[1])
             if dist > z.radius_m + zone_tol_m:
                 logger.warning(
-                    "[world] dump_truck: %s は排土ゾーン %s の外で排土を試みた "
-                    "(dist=%.1fm > r=%.1f+tol=%.1f) — 計上せず payload 維持 (%.2f m3)。"
-                    "正しいゾーンへ移動してから dump すること。",
+                    "[world] dump_truck: %s attempted to dump outside dump zone %s "
+                    "(dist=%.1fm > r=%.1f+tol=%.1f) — not accounted, payload kept (%.2f m3). "
+                    "Move to the correct zone before dumping.",
                     truck_id, zone_id, dist, z.radius_m, zone_tol_m, m.payload_m3)
                 return 0.0
         dumped = m.payload_m3
@@ -112,12 +114,12 @@ class WorldModel:
         return dumped
 
     def truck_full(self, truck_id: str, frac: float = 0.95) -> bool:
-        """容量の frac 以上積んでいれば満載とみなす (容量未設定なら False)。"""
+        """Treat as full if loaded to at least frac of capacity (False if capacity is unset)."""
         m = self.member(truck_id)
         return m.payload_capacity_m3 > 0 and m.payload_m3 >= m.payload_capacity_m3 * frac
 
     def job_progress(self, dump_zone_id: str = "") -> dict:
-        """排土ゾーンの達成量/目標/比率/完了フラグ。"""
+        """The dump zone's achieved amount/target/ratio/completion flag."""
         z = self.site.get(dump_zone_id)
         if z is None:
             return {"moved_m3": 0.0, "target_m3": 0.0, "ratio": 0.0, "done": False}
@@ -149,12 +151,12 @@ class WorldModel:
         return n
 
     def terrain_viz(self, max_per_side: int = 180) -> dict | None:
-        """地形 DEM を fusion_viz 用に**規則格子 (heightfield)** で返す or None。
+        """Return the terrain DEM as a **regular grid (heightfield)** for fusion_viz, or None.
 
-        fusion_viz アドオンがこの格子を三角形分割し、頂点法線付きの滑らかなメッシュとして
-        描画する (各セルを平らな cube で描く旧方式の階段状を解消)。既知セルの bbox に絞り、
-        1 辺が `max_per_side` 頂点以下になるよう間引く。未知セルは `unknown` sentinel。
-        返り値: {origin:[x,y], cell_x, cell_y, rows, cols, unknown, heights:[row-major rows*cols]}。
+        The fusion_viz add-on triangulates this grid and renders it as a smooth mesh with vertex normals
+        (eliminating the staircasing of the old approach that drew each cell as a flat cube). Restrict to the bbox of
+        known cells and decimate so that each side has at most `max_per_side` vertices. Unknown cells get the `unknown` sentinel.
+        Return value: {origin:[x,y], cell_x, cell_y, rows, cols, unknown, heights:[row-major rows*cols]}.
         """
         g = self.terrain
         known = ~np.isnan(g.height)
@@ -253,7 +255,7 @@ class WorldModel:
         mean_field: dict[str, Any] | None = None,
         camera_pose: dict[str, Any] | None = None,
     ) -> dict:
-        """fusion_viz(:8101) へ POST する JSON 契約 (前方互換)。"""
+        """The JSON contract POSTed to fusion_viz(:8101) (forward-compatible)."""
         machines = []
         for m in self.fleet.values():
             machines.append({
@@ -313,14 +315,14 @@ class WorldModel:
             "machines": machines,
             "global": glob,
         }
-        # 仮想カメラリグ (オプション)。指定時のみ top-level に載せる (fusion_viz が parse して追従)。
+        # Virtual camera rig (optional). Only put it at the top level when specified (fusion_viz parses it and follows).
         if camera_pose:
             out["camera_pose"] = camera_pose
         return out
 
 
 class WorldFusion:
-    """観測 (pose / plan / cloud / Observation) を WorldModel に統合する。"""
+    """Integrate observations (pose / plan / cloud / Observation) into the WorldModel."""
 
     def __init__(self, model: WorldModel) -> None:
         self.model = model
@@ -365,7 +367,7 @@ class WorldFusion:
         self._bump()
 
     def ingest_observation(self, obs) -> None:  # noqa: ANN001 - world_model_pb2.Observation
-        """CAP Observation の ObservedHeight を terrain grid へ fuse (seam, 次段で viz)。"""
+        """Fuse the CAP Observation's ObservedHeight into the terrain grid (seam; viz in the next stage)."""
         for h in getattr(obs, "heights", []):
             self.model.terrain.upsert(h.x, h.y, h.height_m, getattr(h, "frame_confidence", 1.0))
         self._bump()

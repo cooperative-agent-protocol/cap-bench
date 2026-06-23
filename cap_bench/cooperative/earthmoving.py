@@ -1,15 +1,19 @@
-"""concurrent_earthmoving — 複数運搬車を**同時並行**で回す掘削⇄排土サイクル (Phase C)。
+"""concurrent_earthmoving — a dig<->dump cycle running multiple carriers **concurrently** (Phase C).
 
-cooperative_load が 1 台の積込を束ねるのに対し、これは全 carrier の load-haul-dump を
-asyncio で並行に走らせる。物理的に同時に積めるのは 1 台だけ (1 台の loader) なので「積込スロット」
-だけを排他 (asyncio.Lock) にし、運搬/排土/帰還は重ね合わせる → スループットが上がる。
+Whereas cooperative_load bundles the loading of a single carrier, this runs the load-haul-dump of
+all carriers in parallel via asyncio. Physically only one can be loaded at a time (one loader), so
+only the "loading slot" is made exclusive (asyncio.Lock) while hauling/dumping/returning overlap
+-> throughput goes up.
 
-major-minor MFC の major player 政策をここに実装する:
-- どの待機 carrier から積むかは BestResponseScorer (混雑 shadow price + 機種能力) で決める。
-- loader スロットの相互排他 = hard floor (好き勝手にならない)。
-- 各 carrier の経路は従来どおり Machine operator が共有 canvas から自律計画する。
+The major-player policy of major-minor MFC is implemented here:
+- Which waiting carrier to load next is decided by the BestResponseScorer (congestion shadow price
+  + machine capability).
+- Mutual exclusion of the loader slot = hard floor (no free-for-all).
+- Each carrier's route is, as before, planned autonomously by the Machine operator from the shared
+  canvas.
 
-LLM Site は「掘削エリア・排土エリア・土量・carrier 群」を与えて 1 回呼ぶだけ (意図のみ担当)。
+The LLM Site just calls this once, supplying "dig area, dump area, volume, carrier group" (it is
+only responsible for intent).
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ def _carrier_ids(roles: dict[str, str]) -> list[str]:
 
 def _rank_carriers(coord: Coordinator, carriers: list[str], source_zone: str,
                    target_m3: float | None) -> tuple[list[str], dict[str, Any]]:
-    """BestResponseScorer で carrier の積込開始順を決める (混雑・機種能力で全体効率)。"""
+    """Decide the carriers' loading-start order with the BestResponseScorer (overall efficiency from congestion and machine capability)."""
     try:
         from cap_bench.machine_profiles import profile_for
         from cap_bench.mean_field import BestResponseScorer, Candidate, MachineCaps
@@ -66,7 +70,7 @@ async def _run_concurrent_earthmoving(coord: Coordinator, roles: dict[str, str])
     if not carriers:
         return CoopResult(False, "concurrent_earthmoving requires a 'carriers' role (comma-separated ids).")
 
-    # loader をまず掘削エリアへ (1 回だけ、逐次)。ここが揃って初めて並行積込を始められる。
+    # Move the loader to the dig area first (once, sequentially). Only once this is in place can concurrent loading begin.
     ready_check = getattr(coord, "loader_ready_at_source", None)
     if callable(ready_check):
         try:
@@ -80,13 +84,13 @@ async def _run_concurrent_earthmoving(coord: Coordinator, roles: dict[str, str])
                 return CoopResult(False, f"Loader {loader} could not reach source zone {source_zone}.")
 
     target = coord.remaining_dump_volume(dump_zone)
-    # 目標土量が未指定なら carrier 容量 1 巡ぶんを上限にする (無限ループ防止)。
+    # If the target volume is unspecified, cap it at one round of carrier capacity (prevents an infinite loop).
     if target is None or target <= 0.0:
         target = sum(max(0.0, float(getattr(coord.member(c), "payload_capacity_m3", 0.0))) for c in carriers)
-    remaining = [float(target)]              # 積込割当の残量 (lock 下で減算)
-    delivered = {c: 0.0 for c in carriers}   # 排土済み土量 (carrier 別)
+    remaining = [float(target)]              # remaining load allocation (decremented under the lock)
+    delivered = {c: 0.0 for c in carriers}   # delivered volume (per carrier)
     cycles = {c: 0 for c in carriers}
-    loader_lock = asyncio.Lock()             # loader の物理排他 (積込スロット = 容量 1 の hard floor)
+    loader_lock = asyncio.Lock()             # the loader's physical exclusion (loading slot = capacity-1 hard floor)
 
     order, audit = _rank_carriers(coord, carriers, source_zone, target)
     logger.info("[concurrent_earthmoving] loader=%s carriers=%s target=%.1f order=%s",
@@ -95,10 +99,10 @@ async def _run_concurrent_earthmoving(coord: Coordinator, roles: dict[str, str])
         logger.info("[concurrent_earthmoving] best-response %s", audit)
 
     async def carrier_cycle(cid: str, rank: int) -> None:
-        # ランク順にわずかにずらして起動 → 最良 carrier が先に積込スロットを取りやすくする。
+        # Stagger the start slightly by rank order -> the best carrier is more likely to grab the loading slot first.
         await asyncio.sleep(0.1 * rank)
         while True:
-            # ── 積込スロット (排他): 残量確認 → 配置 → 積込 → 残量減算 ──
+            # -- Loading slot (exclusive): check remaining -> position -> load -> decrement remaining --
             async with loader_lock:
                 if remaining[0] <= 0.05:
                     return
@@ -132,7 +136,7 @@ async def _run_concurrent_earthmoving(coord: Coordinator, roles: dict[str, str])
                     source_zone=source_zone)
                 loaded = float(getattr(coord.member(cid), "payload_m3", 0.0))
                 remaining[0] -= max(0.0, loaded)
-            # ── 運搬 + 排土 (排他外 = 他 carrier の積込と並行) ──
+            # -- Haul + dump (outside the exclusion = concurrent with other carriers' loading) --
             hauled = await coord.dispatch_and_wait(
                 cid, "construction.move", destination_zone=dump_zone, timeout=240.0)
             if hauled:

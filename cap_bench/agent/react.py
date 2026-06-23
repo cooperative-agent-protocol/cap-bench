@@ -1,8 +1,8 @@
-"""ReActLoop — 自作 async ReAct ループ (Site 戦略層 / Machine 戦術層で共用)。
+"""ReActLoop — a hand-rolled async ReAct loop (shared by the Site strategy layer / Machine tactical layer).
 
-1 turn: model.create → assistant 追記 → tool_use 無しなら終了 / 有れば
-concurrency-safe で分割実行 (read 系並列 / actuation 逐次) → tool_result を 1 user
-message に束ねて追記 → 反復。停止条件: end_turn / abort / 終端 finish / max_turns。
+One turn: model.create -> append assistant -> if no tool_use, stop / if present, split execution by
+concurrency-safety (read-type in parallel / actuation sequentially) -> bundle tool_results into one
+user message and append -> repeat. Stop conditions: end_turn / abort / terminal finish / max_turns.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ class ReActConfig:
     concurrency_limit: int = 8
 
 
-# ── イベント ───────────────────────────────────────────────────────
+# ── Events ──────────────────────────────────────────────────────────
 @dataclass
 class AssistantEvent:
     turn: AssistantTurn
@@ -125,17 +125,17 @@ class ReActLoop:
 
     async def run(self, user_prompt: str | list[dict[str, Any]],
                   on_event: Any = None) -> ReActOutcome:
-        """arun を消費して最終 outcome を返す便利メソッド。
+        """Convenience method that consumes arun and returns the final outcome.
 
-        on_event(ev) を渡すと各 ReActEvent を逐次コールバックする (思考ログの telemetry 用)。
-        コールバックは同期・非ブロッキングであること (失敗しても本ループは止めない)。
+        Passing on_event(ev) invokes a callback for each ReActEvent in sequence (for reasoning-log telemetry).
+        The callback must be synchronous and non-blocking (failures do not stop this loop).
         """
         outcome = ReActOutcome(reason="max_turns")
         async for ev in self.arun(user_prompt):
             if on_event is not None:
                 try:
                     on_event(ev)
-                except Exception:  # noqa: BLE001 - telemetry 失敗で推論を止めない
+                except Exception:  # noqa: BLE001 - do not stop inference on telemetry failure
                     pass
             if isinstance(ev, AssistantEvent):
                 outcome.turns += 1
@@ -149,9 +149,9 @@ class ReActLoop:
                 outcome.reason = "aborted"
         return outcome
 
-    # ── tool 実行 (concurrency-safe で分割) ────────────────────────
+    # ── Tool execution (split by concurrency-safety) ───────────────
     async def _run_tools(self, calls: list[ToolCall]) -> list[tuple[ToolCall, ToolResult]]:
-        """連続する concurrency-safe 呼びをまとめて並列、unsafe は単独逐次。順序保存。"""
+        """Run consecutive concurrency-safe calls together in parallel; unsafe ones run alone and sequentially. Order is preserved."""
         results: list[tuple[ToolCall, ToolResult]] = []
         sem = asyncio.Semaphore(self._cfg.concurrency_limit)
         batch: list[ToolCall] = []

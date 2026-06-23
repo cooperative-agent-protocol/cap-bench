@@ -1,19 +1,23 @@
-"""decentralized_earthmoving — 分散 best-response の掘削⇄排土サイクル (ハイブリッド分散)。
+"""decentralized_earthmoving — decentralized best-response dig⇄dump cycle (hybrid decentralized).
 
-**Site は場と意図だけ出し、機体が自走する**: 各 carrier は自分で reserve(loading_slot)[CAP] →
-assess_field → 積込ポーズへ走る → ready 信号 → (積込) → 運搬 → 排土 を回す。**機体間 CAP 交換が
-実際に走る** (ReservationRequest/Status, AgentDialogue)。
+**The Site only emits the field and intent; the machines self-drive**: each carrier itself runs
+reserve(loading_slot)[CAP] → assess_field → drive to the loading pose → ready signal → (load) →
+haul → dump. **Machine-to-machine CAP exchange actually runs** (ReservationRequest/Status,
+AgentDialogue).
 
-ただし **loader の充填だけは coordinator が決定論的に発動する**: ライブで判明したとおり、loader を
-LLM serve ループにして "ready 信号を await→load" させると LLM のタイミング依存でしばしば応答が
-タイムアウトし、carrier が**空荷のまま運搬→排土**してしまう (積込が成立しない)。そこで充填を
-クリティカルパスから外し、「carrier が予約保持して積込ポーズに着いた」段階で coordinator が
-`construction.load` を loader へ確実に発行する。carrier 側の自律 (予約/接近/運搬/排土) と CAP 予約の
-相互排他は維持しつつ、積込が毎回成立するようにした。
+However, **only the loader's fill is actuated deterministically by the coordinator**: as the live
+runs revealed, making the loader an LLM serve loop that "await(ready signal)→load" frequently times
+out depending on LLM timing, so the carrier ends up **hauling→dumping empty** (the load never
+happens). We therefore take the fill off the critical path and have the coordinator reliably issue
+`construction.load` to the loader once "the carrier holds the reservation and has arrived at the
+loading pose". The carrier-side autonomy (reserve/approach/haul/dump) and the CAP-reservation mutual
+exclusion are preserved, while the load now succeeds every time.
 
-相互排他は **approach+load を coordinator 側 Lock で直列化** (確実) + carrier 側 CAP 予約 (実トラフィック)
-の二重。Lock があるので予約は常に GRANTED 取得でき、以前の「DENIED で待ち続けて 1 巡を浪費」現象も解消。
-haul/dump は Lock 外なので carrier 間で並行する。watchdog: 目標(割当)到達/最大巡回/全体 deadline で停止。
+Mutual exclusion is doubled up: **approach+load serialized by a coordinator-side Lock** (reliable) +
+carrier-side CAP reservation (real traffic). Because the Lock exists, the reservation is always
+acquired GRANTED, which also eliminates the earlier "keep waiting on DENIED and waste one round"
+phenomenon. haul/dump are outside the Lock, so they run in parallel across carriers. watchdog: stop
+on reaching the goal (assignment) / max cycles / overall deadline.
 """
 
 from __future__ import annotations
@@ -33,24 +37,29 @@ _HAUL_TIMEOUT_S = 260.0
 _DUMP_TIMEOUT_S = 120.0
 _OVERALL_DEADLINE_S = 1800.0
 _MAX_CYCLES_PER_CARRIER = 8
-# vacate-before-enter (P4): 他 carrier が loader からこの距離内に居る間は積込点が物理的に塞がっている
-# とみなし、退避するまで pose 選定/接近を待つ。積込リング (6.8-8.2m) より十分外側に取る。
+# vacate-before-enter (P4): while another carrier is within this distance of the loader, treat the
+# loading point as physically blocked and wait on pose selection/approach until it vacates. Set well
+# outside the loading ring (6.8-8.2m).
 _SLOT_CLEAR_RADIUS_M = 9.0
 _SLOT_CLEAR_TIMEOUT_S = 120.0
-# 積込スロットを CAP 予約で確保する際の待機上限 [s]。DENIED (他 carrier が保持中) の間ここまで待って再試行する。
+# Upper bound on waiting [s] when acquiring the loading slot via CAP reservation. While DENIED (held
+# by another carrier), wait up to this long and retry.
 _SLOT_RESERVE_TIMEOUT_S = 300.0
-# DENIED 時の再試行間隔 [s]。保持者が解放した直後に待機側が掴めるよう短め (積込数十秒に対し十分応答的)。
+# Retry interval [s] on DENIED. Short so the waiting side can grab the slot right after the holder
+# releases it (responsive enough relative to a load taking tens of seconds).
 _SLOT_RESERVE_RETRY_S = 0.5
-# 実測 bed 到達距離の上限 [m] = 緩い sanity guard。これを超える = carrier が積込点から大きく外れて
-# いる (bucket 到達圏外) ので充填を見送る。standoff の主防止は vacate-before-enter (相手が退避して
-# から接近=自機が正規ポーズに着く)。
-# 値は**候補リングから導出**する (恣意的な定数にしない): 最遠の正規積込候補
-# _LOAD_DIST_CANDIDATES_M=8.2m → bed_dist = 8.2 - _BED_OFFSET_M(2.4) = 5.8m。これに接近 goal_radius
-# (=1.0m, 停車位置/yaw 誤差で carrier はこの範囲だけ手前/奥に止まりうる) を足した 6.8m が「自機の最遠
-# 正規候補に goal 半径内で止まれた」上限。これ未満は zx200 のバケット到達圏内 (実機 ZX200 の放土
-# リーチ ~9m ≫ 6.8m) で、真の物理ゲートは load skill の over-bed verify-before-release が担う。6.0m
-# だと最遠候補(5.8m)+接近誤差で正規に止まった carrier (c30r 実測 6.15m) を弾いて skip-load が連鎖し
-# 全充填が止まる (= contended witness が 0 delivery になる) 不具合があった。
+# Upper bound on measured bed-reach distance [m] = a loose sanity guard. Exceeding it = the carrier
+# is far off the loading point (outside bucket reach), so skip the fill. The primary prevention of
+# standoff is vacate-before-enter (the peer vacates, then we approach = we reach the proper pose).
+# The value is **derived from the candidate ring** (not an arbitrary constant): the farthest proper
+# loading candidate _LOAD_DIST_CANDIDATES_M=8.2m → bed_dist = 8.2 - _BED_OFFSET_M(2.4) = 5.8m. Add
+# the approach goal_radius (=1.0m; due to stop-position/yaw error the carrier may stop this much
+# nearer/farther) to get 6.8m, the bound for "we stopped within goal radius at our farthest proper
+# candidate". Below this is within the zx200's bucket reach (the real ZX200 dump reach ~9m ≫ 6.8m),
+# and the true physical gate is handled by the load skill's over-bed verify-before-release. With 6.0m
+# there was a bug where a carrier properly stopped at the farthest candidate (5.8m) + approach error
+# (c30r measured 6.15m) was rejected, cascading skip-loads and stalling all fills (= the contended
+# witness ends up with 0 delivery).
 _MAX_BED_REACH_M = 6.8
 
 
@@ -75,9 +84,10 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
     loop = asyncio.get_event_loop()
     deadline = loop.time() + _OVERALL_DEADLINE_S
     delivered = {c: 0 for c in carriers}
-    pit_locks = {p.slot: asyncio.Lock() for p in pits}   # per-pit: 異なる pit は並行充填
+    pit_locks = {p.slot: asyncio.Lock() for p in pits}   # per-pit: different pits fill in parallel
 
-    # 各 loader を担当 pit の掘削エリアへ寄せる (並行・1 回)。到達できた pit のみ採用する。
+    # Nudge each loader toward its assigned pit's excavation area (in parallel, once). Keep only the
+    # pits that were reachable.
     async def _nudge(p: Pit) -> Pit | None:
         ready_check = getattr(coord, "loader_ready_at_source", None)
         if not callable(ready_check):
@@ -122,7 +132,7 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
 
     async def carrier_worker(cid: str) -> None:
         cycles = 0
-        pose_idx = 0  # haul が抜けられない積込ポーズに当たったら次候補へ送る (袋小路回避)
+        pose_idx = 0  # if haul can't escape a loading pose, advance to the next candidate (avoid dead-ends)
         while not (loop.time() >= deadline or cycles >= _MAX_CYCLES_PER_CARRIER):
             cycles += 1
             if _job_done():
@@ -132,11 +142,13 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
             if pit is None:
                 break
             loaded = 0.0
-            # ── 積込スロットを CAP 予約で直列化 (deterministic gate): 並行する carrier_worker が同じ slot を
-            #    要求 → ReservationManager が 1 台に GRANTED・他に DENIED。DENIED 側はここで待って再試行する
-            #    (= 競合下の排他機構=P4 が実際に発火する)。asyncio Lock でなく CAP 予約で直列化することで、
-            #    物理共占を防ぎつつ「競合 → DENY → 待機 → 解放後 grant」という contended な経路を実証する。
-            #    同一ホルダ再要求は idempotent GRANTED なので carrier 自身の cooperative_cycle 内 reserve と競合しない。
+            # ── Serialize the loading slot via CAP reservation (deterministic gate): concurrent
+            #    carrier_workers request the same slot → ReservationManager GRANTs one and DENIEs the
+            #    rest. The DENIED side waits and retries here (= the under-contention exclusion = P4
+            #    actually fires). Serializing via a CAP reservation rather than an asyncio Lock
+            #    prevents physical co-occupancy while demonstrating the contended path "contend →
+            #    DENY → wait → grant after release". A re-request by the same holder is an idempotent
+            #    GRANTED, so it does not contend with the carrier's own reserve inside cooperative_cycle.
             _t_res = loop.time()
             _granted = False
             _logged_deny = False
@@ -145,16 +157,17 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
                     logger.info("[decentralized_earthmoving] RESERVE GRANTED loading slot %s -> %s", pit.slot, cid)
                     _granted = True
                     break
-                if not _logged_deny:   # 競合の証拠: 他 carrier が保持中で DENIED → 待機 (P4 排他が発火)
+                if not _logged_deny:   # evidence of contention: held by a peer, DENIED → wait (P4 exclusion fires)
                     logger.info("[decentralized_earthmoving] RESERVE DENIED loading slot %s for %s "
                                 "(held by peer) — waiting (contention)", pit.slot, cid)
                     _logged_deny = True
                 await asyncio.sleep(_SLOT_RESERVE_RETRY_S)
             if not _granted:
-                logger.info("[decentralized_earthmoving] %s 積込スロット予約待ちタイムアウト — 次 cycle", cid)
+                logger.info("[decentralized_earthmoving] %s loading-slot reservation wait timed out — next cycle", cid)
                 continue
             try:
-                # スロット待機中に他 carrier が job を完走させたら積込しない (完走後の余分な積込=過積を防ぐ)。
+                # If another carrier completes the job while we wait on the slot, don't load (avoid an
+                # extra load after completion = over-loading).
                 if _job_done():
                     continue
                 if remaining_by_pit.get(pit, 0.0) <= 0.05:
@@ -162,13 +175,16 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
                 target_load = max(0.0, min(coord.remaining_capacity(cid), remaining_by_pit[pit]))
                 if target_load <= 0.05:
                     continue
-                # vacate-before-enter (P4): 直前に積込していた他 carrier が積込点から物理的に退避する
-                # まで待ってから pose 選定/接近する。これをやらないと相手がまだ積込点に居る状態で進み、
-                # (a) 相手を transient 障害物視して自機が遠い/不適 pose に押し出される (bucket 到達圏外)、
-                # (b) 二台が同時に積込域に居る、という輻輳が起きる。退避を待てば積込点はクリーン。
-                # naive baseline (release-then-reacquire mutex, NO vacate-before-enter) は
-                # CAP_DISABLE_VACATE_BEFORE_ENTER=1 でこの待機を無効化し、スロットを取得した受け手が
-                # 相手の物理退避を待たずに進入する = handover 比較実験で typed discipline が防ぐ co-occupancy を発火させる。
+                # vacate-before-enter (P4): wait until the other carrier that just loaded physically
+                # vacates the loading point before selecting a pose / approaching. Without this, we
+                # advance while the peer is still at the loading point and hit congestion: (a) we
+                # treat the peer as a transient obstacle and get pushed to a far/unsuitable pose
+                # (outside bucket reach), and (b) two machines are in the loading area at once.
+                # Waiting for it to vacate keeps the loading point clean. The naive baseline
+                # (release-then-reacquire mutex, NO vacate-before-enter) disables this wait via
+                # CAP_DISABLE_VACATE_BEFORE_ENTER=1, so the receiver that acquired the slot enters
+                # without waiting for the peer to physically vacate = in the handover comparison
+                # experiment this fires the co-occupancy that the typed discipline prevents.
                 import os as _os
                 _vacate_before_enter = _os.environ.get("CAP_DISABLE_VACATE_BEFORE_ENTER") != "1"
                 _t_wait = loop.time()
@@ -182,7 +198,8 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
                            for oc in carriers if oc != cid):
                         break
                     await asyncio.sleep(1.0)
-                # 積込点がクリーンになった後に pose を選ぶ (相手を障害物視して遠い pose に押されない)。
+                # Select the pose after the loading point is clean (so we aren't pushed to a far pose
+                # by treating the peer as an obstacle).
                 try:
                     arrangements = coord.choose_loading_arrangements(
                         pit.loader, cid, source_zone=pit.zone, dump_zone=dump_zone, max_candidates=6)
@@ -195,8 +212,9 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
                     parameters={
                         "cooperative_role": "approach", "loader_id": pit.loader,
                         "source_zone": pit.zone, "loading_slot": pit.slot,
-                        # coordinator がスロットを保持済 → carrier 側は reserve/release しない
-                        # (同一ホルダの release が coordinator の hold を解放して二重付与になるのを防ぐ)。
+                        # the coordinator already holds the slot → the carrier side does not
+                        # reserve/release (prevents the same holder's release from freeing the
+                        # coordinator's hold and causing a double grant).
                         "slot_prereserved": True,
                         "goal_x": pose["receiver_x"], "goal_y": pose["receiver_y"],
                         "goal_yaw": pose["receiver_yaw"], "goal_radius_m": 1.0},
@@ -211,17 +229,19 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
                                    "(advancing to next candidate pose)", cid, pit.zone)
                     pose_idx = min(pose_idx + 1, len(arrangements) - 1)
                     continue
-                # 実停車 pose から実バケット到達 (swing/reach/荷台中心) を測る。固定 bed_dist=5.0m だと停車
-                # 距離がずれた時にバケットが荷台を越えて当たる/手前に落とす。measured geometry を渡して椀を
-                # 実荷台中心へ運ぶ + over-bed verify-before-release を有効化する。到達不能 (遠すぎ) なら積込点
-                # に物理到達できていない → 充填せず次 cycle で寄り直す (standoff からの administrative 充填を防ぐ)。
+                # Measure the actual bucket reach (swing/reach/bed-center) from the actual stop pose.
+                # With a fixed bed_dist=5.0m, when the stop distance is off the bucket overshoots the
+                # bed and hits it / drops short. Pass the measured geometry to carry the bucket to the
+                # actual bed center + enable over-bed verify-before-release. If unreachable (too far),
+                # we have not physically reached the loading point → skip the fill and re-approach next
+                # cycle (prevents an administrative fill from a standoff).
                 bed = coord.measured_bed_geometry(pit.loader, cid)
                 if bed is None or float(bed.get("bed_dist_m", 99.0)) > _MAX_BED_REACH_M:
                     logger.warning("[decentralized_earthmoving] %s not within bucket reach (bed_dist=%s) — skip load",
                                    cid, None if bed is None else round(float(bed["bed_dist_m"]), 2))
                     pose_idx = min(pose_idx + 1, len(arrangements) - 1)
                     continue
-                # coordinator が loader の充填を確実発動 (LLM serve に依存しない)。
+                # The coordinator reliably actuates the loader's fill (no dependence on LLM serve).
                 await coord.dispatch_and_wait(
                     pit.loader, "construction.load",
                     parameters={"target_truck": cid, "target_volume_m3": target_load,
@@ -234,17 +254,20 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
                 loaded = float(getattr(coord.member(cid), "payload_m3", 0.0))
                 remaining_by_pit[pit] -= max(0.0, loaded)
             finally:
-                # 積込完了 → スロット引継ぎ。CAP_HANDOVER_MODE=routed なら待機中の他 carrier へ
-                # 検証済み typed Handover で atomic に所有権移譲 (P4 primitive を本番サイクルで発火;
-                # free window なし)。既定 (naive) は通常 release で、待機中の予約が次に GRANTED され
-                # 取り直す = release-then-reacquire。どちらも vacate-before-enter と併せ物理共占ゼロを狙う。
+                # Load done → slot handover. With CAP_HANDOVER_MODE=routed, atomically transfer
+                # ownership to a waiting carrier via a verified typed Handover (fires the P4 primitive
+                # in the production cycle; no free window). The default (naive) is an ordinary release,
+                # and the next waiting reservation is GRANTED and reacquires = release-then-reacquire.
+                # Both, together with vacate-before-enter, aim for zero physical co-occupancy.
                 _moved = coord.handover_or_release(pit.slot, cid)
                 logger.info("[decentralized_earthmoving] loading slot %s by %s -> %s",
                             pit.slot, cid, "HANDOVER to waiter" if _moved else "RELEASED")
-            # ── haul + dump: ダンプ点を CAP 予約で直列化する。2 carrier が同時にダンプ域へ殺到すると
-            #    相互に経路を塞いで輻輳する (実機 v10 で mst110cr が入れず stuck)。積込スロットと同じ
-            #    deterministic な予約 (GRANTED/DENIED/待機) で 1 台ずつダンプし、輻輳を避ける。資源は
-            #    load→release→dump の順で取得/解放するので hold-and-wait は起きず deadlock しない。
+            # ── haul + dump: serialize the dump point via CAP reservation. If 2 carriers rush the
+            #    dump area at once they block each other's routes and congest (in real-machine v10
+            #    mst110cr couldn't get in and got stuck). With the same deterministic reservation as
+            #    the loading slot (GRANTED/DENIED/wait), they dump one at a time and avoid congestion.
+            #    Resources are acquired/released in load→release→dump order, so there is no
+            #    hold-and-wait and no deadlock.
             dump_slot = f"dump:{dump_zone}"
             _t_dr = loop.time()
             _dgranted = False
@@ -263,29 +286,34 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
             delivered_this = False
             if _dgranted:
                 try:
-                    # carrier 自走で dump へ (ダンプ点を確保済 = 単独で進入)。
+                    # The carrier self-drives to the dump (dump point reserved = enters alone).
                     hauled = await coord.dispatch_and_wait(
                         cid, "construction.cooperative_cycle",
                         parameters={"cooperative_role": "haul", "dump_zone": dump_zone,
                                     "goal_x": _zone_center(coord, dump_zone)[0],
                                     "goal_y": _zone_center(coord, dump_zone)[1], "goal_radius_m": 4.0},
                         destination_zone=dump_zone, timeout=_HAUL_TIMEOUT_S)
-                    # coordinator が construction.dump を発行 (Site が dump_truck で moved_volume を計上)。
-                    # cooperative_cycle は SkillName でないため accounting が走らない。明示 dump で delivered を実体化。
+                    # The coordinator issues construction.dump (the Site accounts moved_volume via
+                    # dump_truck). cooperative_cycle is not a SkillName, so accounting does not run.
+                    # An explicit dump materializes the delivered amount.
                     if hauled and loaded > 0.0:
                         dumped_ok = await coord.dispatch_and_wait(
                             cid, "construction.dump", destination_zone=dump_zone, timeout=_DUMP_TIMEOUT_S)
                         if dumped_ok:
                             delivered[cid] += 1
                             delivered_this = True
-                    # 帰り走行も dump 予約 (= 走行回廊) で直列化する: dump 後、ローダー手前の staging へ
-                    # 戻り切るまで dump_slot を保持してから release する。dump_slot は外向き haul の間も
-                    # 保持されている (上の reserve)、ので「外向き→dump→帰り」の round-trip 全体が 1 台に
-                    # 直列化され、「自機の帰り走行」と「待機 carrier の外向き haul」が中間回廊で正面衝突
-                    # するのを防ぐ (実機で観測された carrier↔carrier 走行衝突の根治)。staging はローダーから
-                    # dump 方向へ ~12m (_SLOT_CLEAR_RADIUS_M=9m の外側) なので次 cycle の最終接近は短く、
-                    # 近ローダー区間は slot-clear-wait が守る。資源は依然 1 つずつ (slot S → release →
-                    # dump_slot → release) なので hold-and-wait は起きず deadlock しない (P3a/P7 と整合)。
+                    # Serialize the return drive with the dump reservation (= travel corridor) too:
+                    # after dumping, hold dump_slot until fully back at the staging point just before
+                    # the loader, then release. dump_slot is also held during the outbound haul (the
+                    # reserve above), so the whole "outbound→dump→return" round-trip is serialized to
+                    # one machine, preventing a head-on collision in the middle corridor between "our
+                    # return drive" and "a waiting carrier's outbound haul" (the fix for the
+                    # carrier↔carrier travel collisions observed on real machines). The staging point
+                    # is ~12m from the loader toward the dump (outside _SLOT_CLEAR_RADIUS_M=9m), so the
+                    # final approach next cycle is short, and the near-loader segment is protected by
+                    # slot-clear-wait. Resources are still acquired one at a time (slot S → release →
+                    # dump_slot → release), so there is no hold-and-wait and no deadlock (consistent
+                    # with P3a/P7).
                     if hauled:
                         exm = coord.member(pit.loader)
                         lx, ly = (float(exm.x), float(exm.y)) if getattr(exm, "has_pose", False) \
@@ -304,9 +332,10 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
             if delivered_this:
                 pose_idx = 0
             elif not hauled:
-                # この積込ポーズからは排土へ抜けられなかった。次 cycle は別候補ポーズを試す。
+                # Could not escape to the dump from this loading pose. Try a different candidate pose next cycle.
                 pose_idx = min(pose_idx + 1, len(arrangements) - 1)
-            # 未配送 (haul/dump 失敗) なら積込割当を戻し、別 cycle で再掘削させる (over-dig せず完走へ到達可能に)。
+            # If not delivered (haul/dump failed), return the loading assignment and re-dig in another
+            # cycle (so completion is reachable without over-digging).
             if loaded > 0.0 and not delivered_this:
                 async with pit_locks[pit.slot]:
                     remaining_by_pit[pit] += loaded
@@ -315,8 +344,9 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
     await asyncio.gather(*(carrier_worker(c) for c in carriers), return_exceptions=True)
 
     moved = coord.remaining_dump_volume(dump_zone)
-    # 完走判定は **delivered volume 基準** (job の真の進捗 = dump zone の moved_volume)。目標土量が
-    # ある時は remaining_dump_volume<=0.05 のみで done (積込割当を done に使うと空 cycle が done 扱い=旧バグ)。
+    # Completion is judged on **delivered volume** (the job's true progress = the dump zone's
+    # moved_volume). When there is a target volume, done iff remaining_dump_volume<=0.05 (using the
+    # loading assignment for done would count an empty cycle as done = the old bug).
     done = (moved is not None and moved <= 0.05) if has_target \
         else all(v <= 0.05 for v in remaining_by_pit.values())
     detail = (f"Decentralized earthmoving over {len(pits)} pit(s) "
@@ -332,9 +362,9 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
 
 
 def _zone_center(coord: Coordinator, zone_id: str) -> tuple[float, float]:
-    """dump ゾーン中心 (haul の goal hint)。取得失敗時は (0,0)。"""
+    """Dump zone center (goal hint for haul). Returns (0,0) on lookup failure."""
     try:
-        z = coord._site.world.get(zone_id)  # noqa: SLF001 - Coordinator 内部の Site 参照と同様
+        z = coord._site.world.get(zone_id)  # noqa: SLF001 - same as the Coordinator's internal Site reference
         if z is not None:
             return float(z.center_xy[0]), float(z.center_xy[1])
     except Exception:  # noqa: BLE001

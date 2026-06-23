@@ -1,15 +1,16 @@
-"""MachineCoordinationClient — 機体側の CAP 調整層クライアント。
+"""MachineCoordinationClient — the CAP coordination-layer client on the machine side.
 
-機体 (オペレータ) が共有資源を予約し、他機と握手するための薄いクライアント。CAP の
-ReservationRequest/Release と AgentDialogue(SubgoalComplete) を Site 経由で送受信し、
-gRPC ストリーム上の非同期 request/response を **reservation_id で相関** させて await 可能にする。
+A thin client for a machine (operator) to reserve shared resources and handshake with other
+machines. It sends/receives CAP ReservationRequest/Release and AgentDialogue(SubgoalComplete)
+via the Site, and makes asynchronous request/response over the gRPC stream awaitable by
+**correlating on reservation_id**.
 
-- request(resource_id) → reservation_status を待って返す (GRANTED/DENIED)。
-- release(resource_id)。
-- signal(subgoal, participants) → 他機へ SubgoalComplete を送る (例: "受取準備OK"/"満載")。
-- await_signal(...) → 他機からの SubgoalComplete を待つ (ランデブー握手の受け側)。
+- request(resource_id) -> wait for and return reservation_status (GRANTED/DENIED).
+- release(resource_id).
+- signal(subgoal, participants) -> send SubgoalComplete to other machines (e.g. "ready to receive"/"full").
+- await_signal(...) -> wait for SubgoalComplete from other machines (receiving side of the rendezvous handshake).
 
-機体 agent (base.py) が所有し、on_frame から reservation_status / agent_dialogue を流し込む。
+Owned by the machine agent (base.py), which feeds reservation_status / agent_dialogue in from on_frame.
 """
 
 from __future__ import annotations
@@ -43,9 +44,9 @@ class MachineCoordinationClient:
         self._send = send_fn
         self._pending: dict[str, asyncio.Future] = {}    # reservation_id -> Future[ReservationStatus]
         self._dialogue_q: asyncio.Queue = asyncio.Queue()
-        self._granted: dict[str, str] = {}               # resource_id -> reservation_id (自機の保持)
+        self._granted: dict[str, str] = {}               # resource_id -> reservation_id (held by self)
 
-    # ── 受信側 (base.on_frame から呼ぶ) ─────────────────────────────────
+    # ── Receiving side (called from base.on_frame) ──────────────────────
     def on_reservation_status(self, status: Any) -> None:
         fut = self._pending.pop(status.reservation_id, None)
         if fut is not None and not fut.done():
@@ -57,10 +58,10 @@ class MachineCoordinationClient:
         except asyncio.QueueFull:  # pragma: no cover
             pass
 
-    # ── 予約 ────────────────────────────────────────────────────────────
+    # ── Reservation ─────────────────────────────────────────────────────
     async def request(self, resource_id: str, *, ttl_s: float | None = None,
                       reason: str = "", timeout: float = 5.0) -> Any | None:
-        """共有資源を予約要求し、reservation_status を待って返す。timeout 超過/未接続なら None。"""
+        """Request a reservation of a shared resource and return after waiting for reservation_status. None on timeout/not connected."""
         rid = f"{self.machine_id}-{resource_id}-{uuid.uuid4().hex[:8]}"
         req = site_agent_pb2.ReservationRequest(
             reservation_id=rid, resource_id=resource_id, holder_id=self.machine_id, reason=reason)
@@ -92,10 +93,10 @@ class MachineCoordinationClient:
     def holds(self, resource_id: str) -> bool:
         return resource_id in self._granted
 
-    # ── 対話 (ランデブー握手) ───────────────────────────────────────────
+    # ── Dialogue (rendezvous handshake) ─────────────────────────────────
     async def signal(self, subgoal: str, *, participants: list[str], task_id: str = "",
                      progress_percent: float = 100.0) -> None:
-        """他機へ SubgoalComplete を送る (例: '受取準備OK' / '満載')。Site が participants へ relay。"""
+        """Send SubgoalComplete to other machines (e.g. 'ready to receive' / 'full'). The Site relays to participants."""
         msg = dialogue_pb2.DialogueMessage(
             message_id=uuid.uuid4().hex[:8],
             intent=dialogue_pb2.DIALOGUE_INTENT_SUBGOAL_COMPLETE,
@@ -112,7 +113,7 @@ class MachineCoordinationClient:
 
     async def await_signal(self, *, contains: str | None = None, from_id: str | None = None,
                            timeout: float = 30.0) -> Any | None:
-        """他機からの SubgoalComplete を待つ。contains/from_id で絞り込み、SubgoalComplete を返す。"""
+        """Wait for SubgoalComplete from other machines. Filter by contains/from_id and return the SubgoalComplete."""
         loop = asyncio.get_event_loop()
         deadline = loop.time() + timeout
         while True:

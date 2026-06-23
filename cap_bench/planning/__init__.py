@@ -1,4 +1,4 @@
-"""経路 contract + 追従コントローラ。"""
+"""Route contract + path-following controller."""
 
 from __future__ import annotations
 

@@ -1,7 +1,7 @@
-"""CAP_* 環境変数 / エンドポイント / モデル ID を 1 つの pydantic モデルに集約。
+"""Consolidates the CAP_* environment variables / endpoints / model IDs into a single pydantic model.
 
-各所に散らばった `os.environ.get("CAP_...", default)` を typed な SSoT にする。
-env 名の typo はここだけ見れば分かり、default の不整合も防げる。
+Turns the `os.environ.get("CAP_...", default)` calls scattered everywhere into a typed SSoT.
+env-name typos are visible in just this one place, and default inconsistencies are prevented too.
 """
 
 from __future__ import annotations
@@ -12,11 +12,11 @@ from pydantic import BaseModel, ConfigDict
 
 from cap_bench.types import HalBackend, MachineMode
 
-# モデル ID (Anthropic)。Site=戦略 (高性能), Machine=戦術 (高速)。
+# Model IDs (Anthropic). Site = strategy (high capability), Machine = tactics (fast).
 DEFAULT_SITE_MODEL = "claude-sonnet-4-6"
 DEFAULT_MACHINE_MODEL = "claude-haiku-4-5-20251001"
 
-# ネットワーク既定 (operasim HTTP / fusion_viz ingest / pathplan oracle / CAP gRPC)
+# Network defaults (operasim HTTP / fusion_viz ingest / pathplan oracle / CAP gRPC)
 DEFAULT_OPERASIM_PORT = 8100
 DEFAULT_FUSION_VIZ_PORT = 8101
 DEFAULT_PATHPLAN_PORT = 8102
@@ -32,7 +32,7 @@ def _csv_items(value: str) -> tuple[str, ...]:
 
 
 class CapSettings(BaseModel):
-    """実行時設定。`CapSettings.from_env()` で env から構築する。"""
+    """Runtime settings. Build from env with `CapSettings.from_env()`."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -48,42 +48,47 @@ class CapSettings(BaseModel):
     fusion_viz_enabled: bool = True
     fusion_viz_url: str = f"http://localhost:{DEFAULT_FUSION_VIZ_PORT}"
 
-    # ダッシュボード (NL 指示 + 思考ログ, :8200)。"" なら telemetry/goal-poll を無効化。
+    # Dashboard (NL instructions + reasoning log, :8200). "" disables telemetry/goal-poll.
     dashboard_url: str = ""
 
-    # pangaea 経路計画オラクル (in-process 既定 / pathplan addon :8102)。無効 or 到達不可なら plan_path は失敗。
+    # pangaea path-planning oracle (in-process by default / pathplan addon :8102). plan_path fails if disabled or unreachable.
     pangaea_planner_enabled: bool = True
     pangaea_plan_url: str = f"http://localhost:{DEFAULT_PATHPLAN_PORT}"
 
-    # 現場地形 (DEM)。"" / "flat" / "slope:<deg>[:<heading>]" / "*.npy" / "*.csv"。
-    # 地形が入ると fused terrain の worst_slope と canvas no-go に使われる。
+    # Site terrain (DEM). "" / "flat" / "slope:<deg>[:<heading>]" / "*.npy" / "*.csv".
+    # When terrain is loaded it is used for the fused terrain's worst_slope and the canvas no-go.
     site_terrain: str = ""
     terrain_no_go_slope_deg: float = 30.0
     terrain_no_go_tile_m: float = 2.0
     terrain_no_go_max_obstacles: int = 512
-    # 斜度を評価する空間スケール [m]。DEM セル (0.5m) 単位の生勾配は車体下の微地形 (0.3m の段差で
-    # ~30deg) を no-go と誤検出するので、車体スケール (~3m) に平滑化してから斜度を測る。0/負で平滑化なし。
+    # Spatial scale [m] at which to evaluate slope. The raw gradient at DEM-cell granularity (0.5m)
+    # misdetects micro-terrain under the vehicle (a 0.3m step gives ~30deg) as no-go, so slope is
+    # measured after smoothing to the vehicle scale (~3m). 0/negative means no smoothing.
     terrain_no_go_eval_scale_m: float = 3.0
 
-    # Agent を起動していないが Unity/現場には存在する機体。Site/Fusion が read-only で pose を購読し、
-    # fleet/canvas に machine obstacle として載せる。後で Machine Agent を追加すると同じ id が active になる。
+    # Machines whose Agent is not launched but that exist in Unity/the site. Site/Fusion subscribe to
+    # their pose read-only and place them on fleet/canvas as machine obstacles. Adding a Machine Agent
+    # later makes the same id active.
     observed_machines: tuple[str, ...] = ()
 
-    # 平均場制御 (major-minor MFC, mean_field.proto)。Site (major player) が現場の人口状態を
-    # 集約した MeanFieldSnapshot + shadow price をキャンバス/可視化に載せる (Phase A は観測のみ)。
-    # eta = 価格の双対上昇法学習率 λ_{t+1}(z)=[λ_t(z)+η(occ_t(z)-cap(z))]_+。
+    # Mean-field control (major-minor MFC, mean_field.proto). The Site (major player) aggregates the
+    # site's population state and places a MeanFieldSnapshot + shadow price onto the canvas/visualization
+    # (Phase A is observation only).
+    # eta = the dual ascent learning rate of the price λ_{t+1}(z)=[λ_t(z)+η(occ_t(z)-cap(z))]_+.
     mean_field_enabled: bool = True
     mean_field_eta: float = 0.5
-    # best-response scorer の externality (混雑 shadow price) 項の重み。price-aware assignment の
-    # A/B 用: 0.0 で混雑を無視 (price-OFF, 最近傍/幾何最小に戻る)、>0 で混雑回避が効く (price-ON)。
+    # Weight of the externality (congestion shadow price) term in the best-response scorer. For A/B of
+    # price-aware assignment: 0.0 ignores congestion (price-OFF, falls back to nearest/geometric minimum),
+    # >0 enables congestion avoidance (price-ON).
     mean_field_best_response_w_ext: float = 1.0
 
-    # 仮想カメラリグ (論文/README 撮影用, オプション・既定 OFF)。ON にすると cap が唯一の camera
-    # pose master となり Unity + fusion_viz が同一視点で追従する。実機運用には不要 (観測専用)。
+    # Virtual camera rig (for paper/README capture, optional, OFF by default). When ON, cap becomes the
+    # single camera-pose master and Unity + fusion_viz follow the same viewpoint. Not needed for real
+    # operation (observation only).
     camera_rig_enabled: bool = False
     camera_rig_topic: str = "/viz/camera_rig"
     camera_fov_deg: float = 50.0
-    # Unity の ScreenCapture 出力先 (orchestrator と共有)。Unity は <dir>/unity_view_<token>.png に書く。
+    # Unity's ScreenCapture output destination (shared with the orchestrator). Unity writes to <dir>/unity_view_<token>.png.
     unity_shot_dir: str = ""
 
     site_model: str = DEFAULT_SITE_MODEL

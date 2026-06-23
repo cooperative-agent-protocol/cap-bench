@@ -1,7 +1,7 @@
-"""経路 contract。
+"""Route contract.
 
-経路生成は pangaea oracle が担当する。ここには pangaea が返した waypoints を move/haul に渡すための
-軽量データ型だけを置く。
+Route generation is handled by the pangaea oracle. This module holds only the lightweight data types
+for passing the waypoints pangaea returns into move/haul.
 """
 
 from __future__ import annotations
@@ -18,8 +18,8 @@ Obstacle = tuple[float, float, float]  # (cx, cy, radius_m)
 class Route:
     waypoints: list[Point]
     plan_id: str = field(default_factory=lambda: f"plan-{uuid.uuid4().hex[:8]}")
-    feasible: bool | None = None     # pangaea MuJoCo 動的成立性 (None=未検証)
-    slope_deg: float | None = None   # 経路上の最悪勾配
+    feasible: bool | None = None     # pangaea MuJoCo dynamic feasibility (None=unverified)
+    slope_deg: float | None = None   # worst slope along the route
 
     def to_dict(self) -> dict:
         return {"plan_id": self.plan_id, "waypoints": [[round(x, 3), round(y, 3)] for x, y in self.waypoints]}

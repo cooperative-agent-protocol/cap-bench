@@ -1,10 +1,10 @@
-"""ModelClient 抽象 — ReAct ループの LLM 呼び出し境界。
+"""ModelClient abstraction — the LLM-call boundary of the ReAct loop.
 
-- `AnthropicModelClient`: 生 Anthropic SDK (`anthropic.AsyncAnthropic`) を叩く。
-  prompt caching (system + tools 尾部に cache_control) を有効化。
-- `FakeModelClient`: スクリプト化した turn を順に返す。ネット不要・決定論的でテスト用。
+- `AnthropicModelClient`: calls the raw Anthropic SDK (`anthropic.AsyncAnthropic`).
+  Enables prompt caching (cache_control at the tail of system + tools).
+- `FakeModelClient`: returns scripted turns in order. No network, deterministic, for tests.
 
-LangGraph 等は使わず、messages API を直接扱う薄い層に留める。
+Stays a thin layer that handles the messages API directly, without LangGraph or the like.
 """
 
 from __future__ import annotations
@@ -23,12 +23,12 @@ class ToolCall:
 
 @dataclass
 class AssistantTurn:
-    """モデル 1 応答の正規化結果。"""
+    """Normalized result of one model response."""
 
     text: str
     tool_calls: list[ToolCall]
     stop_reason: str
-    raw_content: list[dict[str, Any]]  # messages に append する assistant content (provider 形式)
+    raw_content: list[dict[str, Any]]  # assistant content appended to messages (provider format)
     usage: dict[str, int] = field(default_factory=dict)
 
 
@@ -48,7 +48,7 @@ def _content_to_raw(text: str, tool_calls: Sequence[ToolCall]) -> list[dict[str,
 
 @dataclass
 class ScriptedTurn:
-    """FakeModelClient に渡す 1 turn の台本。"""
+    """Script for one turn passed to FakeModelClient."""
 
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
@@ -56,15 +56,15 @@ class ScriptedTurn:
 
 
 class FakeModelClient:
-    """台本 turn を順に返すテスト用クライアント (ネット不要)。
+    """Test client that returns scripted turns in order (no network).
 
-    最後の turn 以降は end_turn の空応答を返す (ループの安全停止確認用)。
+    After the last turn, it returns an empty end_turn response (to confirm the loop stops safely).
     """
 
     def __init__(self, turns: Sequence[ScriptedTurn]) -> None:
         self._turns = list(turns)
         self._i = 0
-        self.calls: list[dict[str, Any]] = []  # 渡された (system, messages, tools) を記録
+        self.calls: list[dict[str, Any]] = []  # record the (system, messages, tools) passed in
 
     async def create(
         self,

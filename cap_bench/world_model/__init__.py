@@ -1,7 +1,7 @@
-"""Site Agent が参照するワールドモデル。
+"""The world model the Site Agent references.
 
-- construction_site: 論理ゾーン層 (zone / 残量) — 既存
-- world_model: 計量層 (fleet pose / terrain grid) + センサーフュージョン + viz 契約
+- construction_site: logical zone layer (zone / remaining volume) — existing
+- world_model: metric layer (fleet pose / terrain grid) + sensor fusion + viz contract
 """
 
 from cap_bench.world_model.construction_site import (

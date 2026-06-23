@@ -1,9 +1,9 @@
-"""ROS 2 message と互換な JSON schema の Python TypedDict 定義。
+"""Python TypedDict definitions of a JSON schema compatible with ROS 2 messages.
 
-pangaea/addon/operasim/http_bridge.hpp が返す JSON 形式 (= ROS msg そのまま nested)
-と一致する型を提供する。rosbridge / Foxglove WebSocket Protocol とも互換。
+Provides types matching the JSON format returned by pangaea/addon/operasim/http_bridge.hpp
+(= ROS msgs nested as-is). Also compatible with rosbridge / Foxglove WebSocket Protocol.
 
-HTTP HAL と ROS2 HAL の両方でこの型を使うことで、msg schema を 1 箇所に集約。
+Using these types in both the HTTP HAL and the ROS2 HAL consolidates the msg schema in one place.
 """
 
 from __future__ import annotations
@@ -12,21 +12,21 @@ from typing import TypedDict
 
 
 class Time(TypedDict):
-    """builtin_interfaces/Time。"""
+    """builtin_interfaces/Time."""
 
     sec: int
     nanosec: int
 
 
 class Header(TypedDict):
-    """std_msgs/Header。"""
+    """std_msgs/Header."""
 
     stamp: Time
     frame_id: str
 
 
 class Vec3(TypedDict):
-    """geometry_msgs/Vector3 と geometry_msgs/Point に共通の {x,y,z}。"""
+    """The {x,y,z} common to geometry_msgs/Vector3 and geometry_msgs/Point."""
 
     x: float
     y: float
@@ -34,7 +34,7 @@ class Vec3(TypedDict):
 
 
 class Quat(TypedDict):
-    """geometry_msgs/Quaternion。"""
+    """geometry_msgs/Quaternion."""
 
     x: float
     y: float
@@ -43,28 +43,28 @@ class Quat(TypedDict):
 
 
 class Twist(TypedDict):
-    """geometry_msgs/Twist。"""
+    """geometry_msgs/Twist."""
 
     linear: Vec3
     angular: Vec3
 
 
 class Pose(TypedDict):
-    """geometry_msgs/Pose。"""
+    """geometry_msgs/Pose."""
 
     position: Vec3
     orientation: Quat
 
 
 class PoseStamped(TypedDict):
-    """geometry_msgs/PoseStamped。"""
+    """geometry_msgs/PoseStamped."""
 
     header: Header
     pose: Pose
 
 
 class QuaternionStamped(TypedDict):
-    """geometry_msgs/QuaternionStamped。"""
+    """geometry_msgs/QuaternionStamped."""
 
     header: Header
     quaternion: Quat
@@ -72,16 +72,16 @@ class QuaternionStamped(TypedDict):
 
 class PoseWithCovariance(TypedDict):
     pose: Pose
-    covariance: list[float]  # 36 要素
+    covariance: list[float]  # 36 elements
 
 
 class TwistWithCovariance(TypedDict):
     twist: Twist
-    covariance: list[float]  # 36 要素
+    covariance: list[float]  # 36 elements
 
 
 class Odometry(TypedDict):
-    """nav_msgs/Odometry。"""
+    """nav_msgs/Odometry."""
 
     header: Header
     child_frame_id: str
@@ -90,7 +90,7 @@ class Odometry(TypedDict):
 
 
 class JointState(TypedDict):
-    """sensor_msgs/JointState。"""
+    """sensor_msgs/JointState."""
 
     header: Header
     name: list[str]
@@ -100,32 +100,32 @@ class JointState(TypedDict):
 
 
 class Float64(TypedDict):
-    """std_msgs/Float64。"""
+    """std_msgs/Float64."""
 
     data: float
 
 
 class Bool(TypedDict):
-    """std_msgs/Bool。"""
+    """std_msgs/Bool."""
 
     data: bool
 
 
 class Float64MultiArray(TypedDict, total=False):
-    """std_msgs/Float64MultiArray (簡略化: data のみ必須)。"""
+    """std_msgs/Float64MultiArray (simplified: only data is required)."""
 
     data: list[float]
 
 
 class TransformVec(TypedDict):
-    """geometry_msgs/Transform。translation + rotation。"""
+    """geometry_msgs/Transform. translation + rotation."""
 
     translation: Vec3
     rotation: Quat
 
 
 class TransformStamped(TypedDict):
-    """geometry_msgs/TransformStamped。"""
+    """geometry_msgs/TransformStamped."""
 
     header: Header
     child_frame_id: str
@@ -133,24 +133,24 @@ class TransformStamped(TypedDict):
 
 
 class TFMessage(TypedDict):
-    """tf2_msgs/TFMessage。"""
+    """tf2_msgs/TFMessage."""
 
     transforms: list[TransformStamped]
 
 
 class Clock(TypedDict):
-    """rosgraph_msgs/Clock。"""
+    """rosgraph_msgs/Clock."""
 
     clock: Time
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# サービス I/O (gazebo_msgs)
+# Service I/O (gazebo_msgs)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 class SpawnModelRequest(TypedDict, total=False):
-    """gazebo_msgs/SpawnModel.Request (簡略化)。"""
+    """gazebo_msgs/SpawnModel.Request (simplified)."""
 
     model_name: str
     model_xml: str
@@ -177,7 +177,7 @@ class SetModelConfigurationResponse(TypedDict):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# ヘルパ: 空メッセージ生成
+# Helpers: empty-message construction
 # ─────────────────────────────────────────────────────────────────────────────
 
 ZERO_COV36: list[float] = [0.0] * 36

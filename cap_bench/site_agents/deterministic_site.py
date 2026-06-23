@@ -1,10 +1,12 @@
-"""Claude Site Agent — 自然言語ゴールを ReAct で WorkOrder 群へ分解・指揮する戦略層。
+"""Claude Site Agent — strategy layer that decomposes a natural-language goal into a
+set of WorkOrders via ReAct and directs them.
 
-rule_based.py (固定 WorkOrder) と共存し、CLI/env で選択する:
-    CAP_SITE_ENGINE=claude  または  python -m cap_bench.site_agents.deterministic_site
+Coexists with rule_based.py (fixed WorkOrders); selected via CLI/env:
+    CAP_SITE_ENGINE=claude  or  python -m cap_bench.site_agents.deterministic_site
 
-CapRuntimeServicer + ConstructionSite を所有。on_frame は状態記録のみ (非ブロッキング) で、
-戦略 ReAct は別タスクで走り servicer の outbox を塞がない。tool は _site_tools.py。
+Owns CapRuntimeServicer + ConstructionSite. on_frame only records state (non-blocking);
+the strategy ReAct runs in a separate task so it does not stall the servicer's outbox.
+Tools live in _site_tools.py.
 """
 
 from __future__ import annotations
@@ -30,15 +32,17 @@ from ._site_tools import build_site_tools
 
 logger = logging.getLogger(__name__)
 
-# 予約権威 (ReservationManager) のトランザクションログを専用 logger で吐く。skill 層 (in-process
-# coord.reserve) と wire 層 (機体の cooperative_cycle が gRPC 越し) のどちらの client からの予約も
-# この 1 本に集約される = P2 (二重付与なし) の正本。各行 "RESTX {json}" を docker logs から抽出して
-# 解析する (seq が単調なので行が交錯しても全順序を復元できる)。
+# Emit the reservation authority's (ReservationManager) transaction log via a dedicated
+# logger. Reservations from either client — the skill layer (in-process coord.reserve) or
+# the wire layer (a machine's cooperative_cycle over gRPC) — are funneled into this single
+# stream = the authoritative record of P2 (no double-grant). Each "RESTX {json}" line is
+# extracted from docker logs and parsed (seq is monotonic, so the total order can be
+# reconstructed even if lines interleave).
 _restx_logger = logging.getLogger("cap.reservation.tx")
 
 
 def _reservation_txlog_sink(rec: dict[str, Any]) -> None:
-    """ReservationManager の各遷移を権威ログとして 1 行 JSON で記録する (P2 witness の正本)。"""
+    """Record each ReservationManager transition as a one-line JSON authoritative log (the canonical P2 witness)."""
     try:
         _restx_logger.info("RESTX %s", json.dumps(rec, separators=(",", ":"), sort_keys=True))
     except Exception:  # noqa: BLE001 - witness logging must never break arbitration
@@ -95,48 +99,49 @@ class DeterministicSiteAgent:
         self._port = port
         self._model_client = model_client
         self._model = model
-        self._telemetry: Any = None  # dashboard TelemetrySink (run() で生成)
+        self._telemetry: Any = None  # dashboard TelemetrySink (created in run())
         self._current_goal_target_volume_m3 = 0.0
-        # 初期ゴール (CAP_SITE_GOAL) を起動時に自動実行するか。dashboard 対話のみにしたいとき 0。
+        # Whether to auto-run the initial goal (CAP_SITE_GOAL) at startup. Set to 0 for dashboard-dialogue-only.
         self._autostart = os.environ.get("CAP_SITE_AUTOSTART", "1") not in ("0", "false", "")
         self.world = ConstructionSite.from_env()
-        # 計量 WorldModel + fusion (FusionService が pose を流し込む、tool が経路を ingest)
+        # Metric WorldModel + fusion (FusionService feeds in poses; tools ingest paths)
         self.world_model = WorldModel(site=self.world)
         self.fusion = WorldFusion(self.world_model)
-        # 運搬車の荷台容量 (掘削⇄排土サイクルの payload 上限)。CAP_TRUCK_CAPACITY_M3 で上書き。
+        # Carrier vessel capacity (payload upper bound of the excavate<->dump cycle). Override via CAP_TRUCK_CAPACITY_M3.
         truck_cap = float(os.environ.get("CAP_TRUCK_CAPACITY_M3", "5.0"))
         for mid in self._targets:
             profile = profile_for(mid)
             if profile.is_carrier:
                 self.world_model.member(mid).payload_capacity_m3 = truck_cap
-        # 現場地形 (DEM) をロード (CAP_SITE_TERRAIN)。plan_path/fusion_viz の勾配表示に使う。
+        # Load the site terrain (DEM) (CAP_SITE_TERRAIN). Used for the slope display in plan_path/fusion_viz.
         if self._settings.site_terrain:
             from cap_bench.world_model.terrain import load_site_terrain
             load_site_terrain(self.world_model, self._settings.site_terrain)
-        # pangaea 経路計画オラクル。plan_path tool が使う。不可時は local planner に切り替えず失敗にする。
-        #   既定: InProcessPangaeaOracle (pangaea を in-process import、pathfind を直叩き)。
-        #   CAP_PANGAEA_ORACLE=http で従来の HTTP pathplan サービス (:8102) に切替可。
+        # The pangaea path-planning oracle, used by the plan_path tool. On failure, do not fall back to a local planner; fail instead.
+        #   Default: InProcessPangaeaOracle (import pangaea in-process and call pathfind directly).
+        #   Set CAP_PANGAEA_ORACLE=http to switch to the legacy HTTP pathplan service (:8102).
         # The pangaea path-planning oracle belongs to the closed reference implementation
         # and is out of scope for this offline benchmark: the scripted machines move in
         # straight lines and the plan_path tool tolerates its absence (getattr default None).
         self.plan_oracle = None
         self.servicer: CapRuntimeServicer | None = None
-        # CAP 調整層: 共有の協調作業資源/ゾーンの予約権威。機体が協調配置へ入る前に予約要求し、
-        # Site が grant/deny(競合)/release を裁定する (Site 全介在でなく分散協調の土台)。
+        # CAP coordination layer: the reservation authority for shared cooperative work resources/zones.
+        # A machine requests a reservation before entering a cooperative placement, and the Site
+        # arbitrates grant/deny(conflict)/release (the foundation for distributed coordination rather than full Site mediation).
         self.reservations = ReservationManager(on_transition=_reservation_txlog_sink)
-        # 平均場制御 (major-minor MFC): Site = major player として現場の人口状態を集約し
-        # shadow price を双対上昇法で計算する。Phase A はキャンバス/fusion_viz に載せて観測するのみ。
+        # Mean-field control (major-minor MFC): the Site = major player aggregates the site's population state
+        # and computes the shadow price via dual ascent. Phase A only puts it on the canvas/fusion_viz for observation.
         # Mean-field congestion pricing belongs to the closed reference implementation
         # and is out of scope for this offline benchmark.
         self.mean_field = None
-        # 記録状態 (on_frame が更新, tool が参照)
+        # Recorded state (updated by on_frame, read by tools)
         self._connected: dict[str, list[str]] = {}
         self._progress: dict[str, dict[str, Any]] = {}
         self._dispatch_meta: dict[str, dict[str, str]] = {}
         if self._observed_machines:
             logger.info("[claude-site] observed inactive machines: %s", ",".join(self._observed_machines))
 
-    # ── tool から参照する read API ─────────────────────────────────
+    # ── read API referenced by tools ─────────────────────────────────
     def connected(self) -> dict[str, list[str]]:
         return dict(self._connected)
 
@@ -154,10 +159,10 @@ class DeterministicSiteAgent:
                                             "ratio": 0.0, "machine_id": machine_id})
 
     def _account_earthwork(self, task_id: str) -> None:
-        """skill 完了時に論理土量を WorldModel へ反映 (sim は土を物理転送しないため)。
+        """On skill completion, reflect the logical soil volume into the WorldModel (the sim does not physically transfer soil).
 
-        load 成功 → 掘削量を計上 + 対象トラックへ積込 (容量 clamp)。
-        dump/haul 成功 → トラックの積載を排土ゾーンへ降ろす。dispatch 時に決めた accounting を 1 度だけ適用。
+        load success -> account for the excavated volume + load it onto the target truck (clamped by capacity).
+        dump/haul success -> unload the truck's payload into the dump zone. Apply the accounting decided at dispatch time exactly once.
         """
         meta = self._dispatch_meta.get(task_id)
         if not meta or meta.get("accounted"):
@@ -176,12 +181,12 @@ class DeterministicSiteAgent:
                 dumped = self.world_model.dump_truck(acc["truck"], acc["dump_zone"])
                 logger.info("[claude-site] earthwork: dumped %.2f m3 at %s (job %s)",
                             dumped, acc["dump_zone"], self.world_model.job_progress(acc["dump_zone"]))
-        except Exception:  # noqa: BLE001 - 計上失敗でもサイクルは継続
+        except Exception:  # noqa: BLE001 - the cycle continues even if accounting fails
             logger.exception("[claude-site] earthwork accounting failed (task=%s)", task_id)
         meta["accounted"] = True
 
     def _ingest_machine_plan_progress(self, machine_id: str, summary: str) -> None:
-        """Machine tactical plan_path が送った経路を fusion_viz 用 WorldModel に取り込む。"""
+        """Ingest the path sent by Machine tactical plan_path into the fusion_viz WorldModel."""
         from cap_bench.world_model.canvas import PLAN_PROGRESS_PREFIX
 
         if not summary.startswith(PLAN_PROGRESS_PREFIX):
@@ -217,7 +222,7 @@ class DeterministicSiteAgent:
         except Exception:  # noqa: BLE001 - route visibility failure must not stop CAP progress handling
             logger.exception("[claude-site] failed to ingest machine plan progress")
 
-    # ── on_frame: 記録のみ (非ブロッキング) ────────────────────────
+    # ── on_frame: record only (non-blocking) ────────────────────────
     async def on_frame(self, machine_id: str, frame: runtime_pb2.CapFrame) -> Any:  # noqa: ARG002
         if frame.HasField("capability_manifest"):
             m = frame.capability_manifest
@@ -235,7 +240,7 @@ class DeterministicSiteAgent:
             logger.info("[claude-site] progress task=%s state=%s %s",
                         pe.task_id, common_pb2.TaskState.Name(pe.state), pe.summary)
             if common_pb2.TaskState.Name(pe.state) == "TASK_STATE_SUCCEEDED":
-                self._account_earthwork(pe.task_id)  # 論理土量を WorldModel へ反映
+                self._account_earthwork(pe.task_id)  # reflect the logical soil volume into the WorldModel
         elif frame.HasField("work_order_ack"):
             ack = frame.work_order_ack
             logger.info("[claude-site] ack task=%s decision=%s",
@@ -258,11 +263,11 @@ class DeterministicSiteAgent:
         return None
 
     async def _send_status(self, machine_id: str, status: Any) -> None:
-        """ReservationStatus を要求元へ返す。
+        """Return the ReservationStatus to the requester.
 
-        servicer.send_to_machine は ConnectResponse(frame=CapFrame) を期待する。
-        cap_sdk の wrap_reservation_status は ConnectRequest を返す (client 用) ので使わず、
-        CapFrame を直接構築して包む (ConnectResponse.frame に ConnectRequest を入れると TypeError)。
+        servicer.send_to_machine expects ConnectResponse(frame=CapFrame).
+        cap_sdk's wrap_reservation_status returns a ConnectRequest (for the client), so do not use it;
+        construct and wrap a CapFrame directly (putting a ConnectRequest into ConnectResponse.frame raises TypeError).
         """
         if self.servicer is None:
             return
@@ -286,25 +291,25 @@ class DeterministicSiteAgent:
         await self._send_status(machine_id, st)
 
     async def _relay_dialogue(self, sender_id: str, frame: runtime_pb2.CapFrame) -> None:
-        """AgentDialogue を宛先 (participant_ids) の他機へ中継する (機体間ランデブー握手)。
+        """Relay an AgentDialogue to the other machines named in the destination (participant_ids) (inter-machine rendezvous handshake).
 
-        CAP の topology は Site がハブなので、機体→機体の対話は Site が relay する。送り主以外で
-        接続済みの participant へ同一フレームを転送する。記録もしておく (観測 tool 用)。
+        Since CAP's topology has the Site as the hub, machine->machine dialogue is relayed by the Site. Forward the
+        same frame to every connected participant other than the sender. Also record it (for observation tools).
         """
         dlg = frame.agent_dialogue
         for pid in dlg.participant_ids:
             if pid != sender_id and pid in self._connected and self.servicer is not None:
                 await self.servicer.send_to_machine(pid, runtime_pb2.ConnectResponse(frame=frame))
-        # 最新の対話を送り主ごとに記録 (tool/デバッグ用)
+        # Record the latest dialogue per sender (for tools/debugging)
         self._dialogue_log = getattr(self, "_dialogue_log", {})
         self._dialogue_log[sender_id] = dlg
         logger.info("[claude-site] dialogue from %s -> %s (%d msgs)",
                     sender_id, list(dlg.participant_ids), len(dlg.messages))
 
     def _reservation_obstacles(self) -> list[dict[str, Any]]:
-        """有効な予約をゾーン幾何と結合し canvas 用 [{resource_id, holder_id, x, y, r}] を返す。
+        """Join active reservations with zone geometry and return [{resource_id, holder_id, x, y, r}] for the canvas.
 
-        resource_id = zone_id。非保持者の経路計画はこれを no-go として避ける (協調作業エリアの密集回避)。
+        resource_id = zone_id. Path planning for non-holders avoids these as no-go regions (to prevent crowding of cooperative work areas).
         """
         import time
         out: list[dict[str, Any]] = []
@@ -318,10 +323,10 @@ class DeterministicSiteAgent:
         return out
 
     def _mean_field_snapshot(self, model: Any) -> dict[str, Any] | None:
-        """MeanFieldEstimator から最新スナップショット (zone/edge field + shadow price) を返す。
+        """Return the latest snapshot (zone/edge field + shadow price) from the MeanFieldEstimator.
 
-        canvas (~2Hz) と fusion_viz (~10Hz) の両 publish 経路から呼ばれる。estimator が内部で
-        ~1Hz にスロットルするので、間は前回値が返る。mean_field 無効なら None。
+        Called from both the canvas (~2Hz) and fusion_viz (~10Hz) publish paths. Since the estimator
+        internally throttles to ~1Hz, the previous value is returned in between. Returns None if mean_field is disabled.
         """
         if self.mean_field is None:
             return None
@@ -448,7 +453,7 @@ class DeterministicSiteAgent:
         loop = ReActLoop(model, tools, ctx, cfg)
         tel = self._telemetry
         if tel is not None:
-            tel.emit("status", f"strategy 開始: {goal}")
-        # run() の on_event で思考ログ (turn/tool_use/tool_result/done) を dashboard へ逐次配信
+            tel.emit("status", f"strategy started: {goal}")
+        # run()'s on_event streams the reasoning log (turn/tool_use/tool_result/done) to the dashboard incrementally
         outcome = await loop.run(goal, on_event=lambda ev: emit_react_event(tel, ev))
         logger.info("[claude-site] strategy finished reason=%s: %s", outcome.reason, outcome.text)
