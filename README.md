@@ -1,6 +1,9 @@
 # cap-bench
 
-A self-contained, **offline** reproduction of the central empirical results in the
+> [!IMPORTANT]
+> **Archived v1 Reproduction Package (RFC-0003 Generation):** Active conformance testing and CAP v2 Spatial Authority Kernel (RFC-0004) verification live in [`cap-conformance`](https://github.com/cooperative-agent-protocol/cap-conformance), [`cap-spec`](https://github.com/cooperative-agent-protocol/cap-spec), and [`cap-reference`](https://github.com/cooperative-agent-protocol/cap-reference) (`cap_sdk.authority`). This repository is preserved as a read-only historical artifact.
+
+A self-contained, **offline** reproduction of the v1 zone-reservation empirical results in the
 CAP paper *"A Model-Checked Coordination Protocol for Shared-Resource Handover in
 Autonomous Earthwork Fleets."*
 
@@ -13,8 +16,8 @@ machines drive scripted straight-line cooperative cycles. The protocol layer bei
 measured — reservation arbitration, the typed Handover lifecycle, frame validation —
 is exercised exactly as in the closed reference implementation.
 
-It carries **no dependency on the closed `cap_pangaea` implementation** (enforced by
-`tests/test_no_private_imports.py`) and exposes no LLM/Anthropic surface.
+It carries **no dependency on any closed field-deployment implementation** (enforced by
+`tests/test_no_private_imports.py`) and exposes no external LLM API surface.
 
 ## What it reproduces
 
