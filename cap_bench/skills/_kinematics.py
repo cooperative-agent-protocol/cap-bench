@@ -2,7 +2,7 @@
 
 The zx200 arm (boom/arm/bucket) is an **X-Z planar 3-link mechanism** where all joints rotate about
 the Y axis (swing turns the plane to an azimuth). Each joint origin has an xyz offset + rpy baseline
-pitch from the URDF (operasim/assets/zx200/zx200.urdf). FK composes these in order and returns the
+pitch from the URDF (assets/zx200/zx200.urdf). FK composes these in order and returns the
 body-frame planar position of the bucket tip (bucket_end) (reach x, height z) and the tip pitch.
 
 IK is for replacing the fixed joint angles (`_DIG_HOLD`) with Cartesian target driving: given a dig

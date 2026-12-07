@@ -1,6 +1,6 @@
 """Enums for proper names (skill / joint / machine / mode / backend).
 
-Hardcoding operasim-specific strings throughout the code turns typos into silent bugs
+Hardcoding simulator-specific strings throughout the code turns typos into silent bugs
 (a failure of the old cap). We consolidate them here into a single `str, Enum` SSoT.
 Because `str, Enum` is a subclass of str, it can be used directly in CAP proto string
 fields or dict keys (equal and hash-matching) and is compatible with existing string comparisons.

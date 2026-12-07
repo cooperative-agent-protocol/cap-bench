@@ -1,6 +1,6 @@
 """Python TypedDict definitions of a JSON schema compatible with ROS 2 messages.
 
-Provides types matching the JSON format returned by pangaea/addon/operasim/http_bridge.hpp
+Provides types matching the JSON format returned by the simulator HTTP bridge
 (= ROS msgs nested as-is). Also compatible with rosbridge / Foxglove WebSocket Protocol.
 
 Using these types in both the HTTP HAL and the ROS2 HAL consolidates the msg schema in one place.

@@ -9,8 +9,8 @@ move -> dump separately). Beware that swapping source and dest will **dump at th
 (for dumping after cooperative loading, move -> dump is recommended).
 
 params:
-- source_waypoints: route to the loading point returned by pangaea plan_path (**optional**. If omitted, no travel — loading wait only)
-- dest_waypoints: route to the dump point returned by pangaea plan_path (**dumping happens here**)
+- source_waypoints: route to the loading point returned by plan_path (**optional**. If omitted, no travel — loading wait only)
+- dest_waypoints: route to the dump point returned by plan_path (**dumping happens here**)
 - load_dwell_sec (default 2.0): loading wait (assumes another machine's excavate)
 - tilt_target_rad / dwell_sec: delegated to dump
 """

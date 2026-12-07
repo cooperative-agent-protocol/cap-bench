@@ -144,7 +144,7 @@ def build_scripted_site(
     targets = (loader, *carriers)
     agent = DeterministicSiteAgent(targets=targets, goal="fault-injection earthmoving",
                             port=port, model_client=fake)
-    # fresh empty world + world model (no operasim, no fusion_viz, no dashboard)
+    # fresh empty world + world model (no physics simulator, no fusion_viz, no dashboard)
     agent.world = ConstructionSite()
     agent.world_model = WorldModel(site=agent.world)
     agent.fusion = WorldFusion(agent.world_model)

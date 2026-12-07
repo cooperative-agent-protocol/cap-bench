@@ -1,7 +1,7 @@
 """Route contract.
 
-Route generation is handled by the pangaea oracle. This module holds only the lightweight data types
-for passing the waypoints pangaea returns into move/haul.
+Route generation is handled by the path-planning oracle. This module holds only the lightweight data types
+for passing the waypoints returned by the planner into move/haul.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ Obstacle = tuple[float, float, float]  # (cx, cy, radius_m)
 class Route:
     waypoints: list[Point]
     plan_id: str = field(default_factory=lambda: f"plan-{uuid.uuid4().hex[:8]}")
-    feasible: bool | None = None     # pangaea MuJoCo dynamic feasibility (None=unverified)
+    feasible: bool | None = None     # MuJoCo dynamic feasibility (None=unverified)
     slope_deg: float | None = None   # worst slope along the route
 
     def to_dict(self) -> dict:

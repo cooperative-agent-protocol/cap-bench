@@ -17,7 +17,7 @@ pose and feeds it into the Site's ``fusion.ingest_pose(mid, x, y, z, quat)`` so 
 Site's WorldModel tracks the fleet (this is what makes ``loader_ready_at_source``,
 ``choose_loading_arrangements``, ``distance_to_zone``, ``wait_until_at_zone`` and the
 physical dump-zone preflight resolve, replacing the real FusionService that reads
-operasim).
+the physics simulator).
 """
 
 from __future__ import annotations
@@ -125,7 +125,7 @@ class KinematicMockHal(MockJointHal):
 class PoseBridge:
     """~10 Hz task feeding each machine's kinematic pose into Site fusion.
 
-    Replaces the real FusionService (which reads operasim) for the headless
+    Replaces the real FusionService (which reads the physics simulator) for the headless
     harness: it polls the HALs and calls ``fusion.ingest_pose`` so the Site's
     WorldModel tracks the fleet pose used by the coordinator and oracles.
     """

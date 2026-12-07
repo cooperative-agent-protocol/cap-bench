@@ -1,12 +1,12 @@
 """Loader that streams site terrain (DEM) into WorldModel.terrain (ConfidenceGrid).
 
-operasim is flat ground with no exteroceptive sensors, so slope does not come from sensing.
+The baseline simulator uses flat ground with no exteroceptive sensors, so slope does not come from sensing.
 Following the legacy idea of a "pre-surveyed per-site terrain grid", we supply the terrain here:
 - synthetic planar slope (for demos/tests): "slope:<deg>[:<heading_deg>]"
 - heightmap file: .npy / .csv (2D height array)
 - "flat" / "" : do nothing (flat ground)
 
-Once terrain is loaded, slope_between() returns a gradient and pangaea's MuJoCo dynamic
+Once terrain is loaded, slope_between() returns a gradient and the MuJoCo dynamic
 feasibility check fires. In the future, LiDAR fused terrain (ingest_observation) will overwrite/
 complement this.
 """
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 def ingest_terrain_dem(world_model: WorldModel, dem_json: str) -> int:
-    """Ingest the DEM JSON published by OperaSim's TerrainDEMPublisher (ROS topic /terrain/dem)
+    """Ingest the DEM JSON published by the physics simulator's TerrainDEMPublisher (ROS topic /terrain/dem)
     into WorldModel.terrain (ConfidenceGrid). Returns the number of ingested cells.
 
     This is the intended path for "automatically receiving the real-world (Unity) terrain at Play
@@ -153,9 +153,9 @@ def slope_no_go_obstacles(
     max_obstacles: int = 512,
     eval_scale_m: float = 3.0,
 ) -> list[dict[str, float | str]]:
-    """Coarsen the steep DEM cells into no-go circle obstacles for pangaea.
+    """Coarsen the steep DEM cells into no-go circle obstacles for the path-planning oracle.
 
-    pangaea's in-process A* does not read the height field itself, so the steep slopes of the Unity
+    The in-process A* planner does not read the height field itself, so the steep slopes of the Unity
     real-world DEM are passed as obstacles on the shared canvas. Passing them per cell would be too
     dense, so they are aggregated per tile_size_m. Slope is measured on the height field smoothed to
     eval_scale_m (vehicle scale) (= so micro-terrain is not misdetected as no-go).

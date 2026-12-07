@@ -58,8 +58,7 @@ DEFAULT_GOAL = (
 def _extract_goal_target_volume_m3(goal: str) -> float:
     """Best-effort deterministic extraction for simple earthwork volume goals."""
     patterns = (
-        r"(?P<v>\d+(?:\.\d+)?)\s*(?:m\^?3|m3|cubic\s+met(?:er|re)s?)",
-        r"(?P<v>\d+(?:\.\d+)?)\s*(?:立方メートル|㎥)",
+        r"(?P<v>\d+(?:\.\d+)?)\s*(?:m\^?3|m3|m³|cubic\s+met(?:er|re)s?)",
     )
     for pat in patterns:
         m = re.search(pat, goal, flags=re.IGNORECASE)
@@ -117,10 +116,9 @@ class DeterministicSiteAgent:
         if self._settings.site_terrain:
             from cap_bench.world_model.terrain import load_site_terrain
             load_site_terrain(self.world_model, self._settings.site_terrain)
-        # The pangaea path-planning oracle, used by the plan_path tool. On failure, do not fall back to a local planner; fail instead.
-        #   Default: InProcessPangaeaOracle (import pangaea in-process and call pathfind directly).
-        #   Set CAP_PANGAEA_ORACLE=http to switch to the legacy HTTP pathplan service (:8102).
-        # The pangaea path-planning oracle belongs to the closed reference implementation
+        # Optional external path-planning oracle, used by the plan_path tool. On failure, do not fall back to a local planner; fail instead.
+        #   In live field-runtime deployments this invokes an in-process or HTTP (:8102) path planner.
+        # The external path-planning oracle belongs to the closed field runtime
         # and is out of scope for this offline benchmark: the scripted machines move in
         # straight lines and the plan_path tool tolerates its absence (getattr default None).
         self.plan_oracle = None
@@ -424,7 +422,7 @@ class DeterministicSiteAgent:
             "constraints. Machine operators own route planning and execution. Cooperative tasks own "
             "interaction arrangements. For movement, send destination_zone or goal_x/goal_y only. Never "
             "provide plan_id, waypoints, source_waypoints, or dest_waypoints from the Site. Machine operators "
-            "read the shared canvas, call their own pangaea plan_path, publish the resulting route to "
+            "read the shared canvas, call their own plan_path oracle, publish the resulting route to "
             "fusion_viz, and replan if they get stuck.\n"
             "Carrier loading approach rule: never dispatch construction.move for a carrier with an EXCAVATION "
             "or source area as destination. If a carrier must receive material from a loader, call "

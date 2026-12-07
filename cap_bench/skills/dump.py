@@ -1,4 +1,4 @@
-"""operasim implementation of the CAP construction.dump skill.
+"""Reference implementation of the CAP construction.dump skill.
 
 For mst110cr: tilt `vessel_pin_joint` to `tilt_target_rad`, dwell, then return.
 For zx200: tilt `bucket_joint` in the curl-out direction and return.
@@ -24,7 +24,7 @@ from cap_bench.types import JointName
 
 logger = logging.getLogger(__name__)
 
-# Vessel joint name on the Unity OperaSim-PhysX side (pangaea/operasim uses vessel_pin_joint).
+# Vessel joint name on the Unity PhysX simulator side (the URDF / MuJoCo side uses vessel_pin_joint).
 # The SSoT for canonical↔alias is contract/machines/*.json, but the dump skill keeps a minimal
 # alias here so it can be used standalone.
 _UNITY_DUMP_JOINT = "dump_joint"

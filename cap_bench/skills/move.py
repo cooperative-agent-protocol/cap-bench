@@ -5,7 +5,7 @@ lowered, the bucket catches/drags on the ground, so before driving we raise the 
 the bucket (only on machines with arm joints; a no-op for carriers).
 
 params:
-- waypoints (JSON str or list[[x,y]]): the route to follow returned by pangaea plan_path.
+- waypoints (JSON str or list[[x,y]]): the route to follow returned by plan_path.
 - goal_x, goal_y (float): goal hint for plan_path. move does not run without waypoints.
 - cruise_speed (float, default 0.5), timeout_sec (float, default 30).
 HAL: get_odometry() -> PurePursuit.step() -> send_tracks_cmd_vel().
@@ -269,7 +269,7 @@ async def execute_move(
 def make_move_skill() -> ScriptedSkill:
     return ScriptedSkill(
         name=SkillName.MOVE,
-        description="Move the machine body along a pangaea-planned waypoint route.",
+        description="Move the machine body along a planned waypoint route.",
         input_schema=MOVE_INPUT_SCHEMA,
         fn=execute_move,
     )

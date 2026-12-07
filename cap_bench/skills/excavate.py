@@ -1,7 +1,7 @@
 """construction.excavate skill (hydraulic excavators such as the zx200).
 
 phase: APPROACH -> PENETRATE -> CURL -> LIFT. In each phase, send boom/arm/bucket via
-`hal.set_position` (-> `/<robot>/<joint>/cmd`, the topic OperaSim-PhysX's JointPosController
+`hal.set_position` (-> `/<robot>/<joint>/cmd`, the topic the PhysX simulator's JointPosController
 subscribes to), and confirm tracking with wait_until_joint_reached. Targets are clamped to the machine limits.
 
 **Adaptive excavation (IK-driven)**: instead of fixed joint angles, **specify the dig point in Cartesian
@@ -131,7 +131,7 @@ async def execute_excavate(
         for joint, raw in targets.items():
             val = _clamp(joint, raw, limits)
             hal.set_position(joint, val)
-        # Joint settling is **best-effort** (same as load): OperaSim does not remove soil, so for dig targets below the
+        # Joint settling is **best-effort** (same as load): the physics simulator does not remove soil, so for dig targets below the
         # surface the bucket hits the ground and cannot reach them. The excavation motion (the arc that pushes down to the
         # ground) still occurs even if unsettled, so continue. Only respect abort.
         for joint, raw in targets.items():

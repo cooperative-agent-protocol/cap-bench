@@ -1,6 +1,6 @@
 """Mock HAL with no ROS2/HTTP dependencies. For verifying skill logic under pytest or on macOS.
 
-Provides the **same method set** (OPERASIM_HAL_API) as HttpOperasimHal / Ros2OperasimHal.
+Provides the **same method set** as the HTTP / ROS 2 simulator HAL adapters.
 send_* push onto the publish history (publish_history), and get_* return from cache.
 
 Calling `set_position(joint, value)` immediately rewrites the internal `_joint_positions`
@@ -62,7 +62,7 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
     def has_arrived(self) -> bool:
         return True
 
-    # ─── OperaSim extensions (subscribe-equivalent: send to sim) ───────
+    # ─── Simulator extensions (subscribe-equivalent: send to sim) ──────
     def send_tracks_cmd_vel(self, linear_x: float, angular_z: float) -> None:
         self._linear_x = float(linear_x)
         self._angular_z = float(angular_z)
@@ -78,7 +78,7 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
         self.publish_history.append((joint_name, float(value)))
 
     def send_joint_setpoint(self, joint_name: str, value: float) -> None:
-        # same behavior as cmd (OperaSim compatible)
+        # same behavior as cmd (physics simulator compatible)
         self.send_joint_cmd(joint_name, value)
 
     def send_front_cmd(
@@ -119,7 +119,7 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
             self._joint_positions[k] = 0.0
         self.publish_history.append(("reset", None))
 
-    # ─── OperaSim extensions (publish-equivalent: read from sim) ───────
+    # ─── Simulator extensions (publish-equivalent: read from sim) ──────
     def get_joint_states(self) -> msgs.JointState:
         names = list(self._joint_names)
         return {
@@ -201,7 +201,7 @@ class MockJointHal(JointCommandInterface, MobilityInterface):
     def get_clock(self) -> msgs.Clock:
         return dict(self._cached_clock)  # type: ignore[return-value]
 
-    # ─── OperaSim extensions (service) ────────────────────────────────
+    # ─── Simulator extensions (service) ───────────────────────────────
     def spawn_urdf_model(self, model_name: str, **kwargs: Any) -> msgs.SpawnModelResponse:  # noqa: ARG002
         return {"success": True, "status_message": f"mock spawn: {model_name}"}
 

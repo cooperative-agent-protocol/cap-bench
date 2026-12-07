@@ -16,7 +16,7 @@ agent only needs the carrier APPROACH/HAUL handlers plus a deterministic ``move`
 Move is deterministic: from the current HAL world pose we build a straight-line
 3-waypoint route to the WorkOrder goal (goal_x/goal_y, falling back to
 target/destination/source zone center) and run ``execute_move`` on it. This stands
-in for the machine reading the shared canvas and calling its own pangaea plan_path.
+in for the machine reading the shared canvas and calling its own plan_path oracle.
 
 Fault hooks (toggled by the harness via a FaultPlan):
   - DUP_RESERVATION   : send the loading-slot ReservationRequest a second time.
@@ -286,6 +286,6 @@ class ScriptedMachineAgent(CapConstructionMachineAgent):
             machine_type=mtype,
             capabilities=[machine_agent_pb2.Capability(skill=name) for name in self.skills],
             current_mode=common_pb2.MACHINE_MODE_SUPERVISED_AUTONOMY,
-            hal_profile="cap-pangaea/fault-injection-sim",
+            hal_profile="cap-bench/fault-injection-sim",
             software_version="0.1.0",
         )

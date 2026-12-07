@@ -60,7 +60,7 @@ class ConfidenceGrid:
         """Sample along the segment a -> b and return the maximum slope between adjacent samples [deg].
 
         Returns 0 if fewer than 2 known cells (terrain unknown -> treated as flat). Used to estimate
-        the "worst slope along the route" passed to pangaea's MuJoCo feasibility check. The sampling
+        the "worst slope along the route" passed to the MuJoCo dynamic feasibility check. The sampling
         interval matches the cell size (since height is quantized per cell, too fine a spacing
         overestimates the slope).
         """

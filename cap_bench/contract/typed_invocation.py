@@ -3,7 +3,7 @@
 CAP v0 keeps ``WorkOrder.parameters`` for compatibility, while the typed path
 uses ``WorkOrder.invocation.typed_params`` (``google.protobuf.Any``). These
 helpers dual-write supported Construction Domain Pack params and dual-read them
-back into the dict shape expected by the existing cap-pangaea skills.
+back into the dict shape expected by the existing benchmark skills.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ _CANONICAL_SKILL_ID = {
 
 
 def canonical_skill_id(skill: str) -> str:
-    """Return the CAP Domain Pack skill id for a cap-pangaea skill name."""
+    """Return the CAP Domain Pack skill id for a benchmark skill name."""
     return _CANONICAL_SKILL_ID.get(str(skill), str(skill))
 
 
@@ -76,7 +76,7 @@ def populate_work_order_invocation(wo: site_agent_pb2.WorkOrder) -> bool:
     The legacy ``wo.skill`` and ``wo.parameters`` fields are intentionally left
     untouched for v0 dual-write compatibility. Returns ``True`` when a typed
     payload was packed, ``False`` for skills that do not yet have a Domain Pack
-    typed params message (for example cap-pangaea's local ``move`` / ``load``).
+    typed params message (for example local ``move`` / ``load``).
     """
     params: dict[str, Any] = dict(wo.parameters)
     skill_id = canonical_skill_id(wo.skill)

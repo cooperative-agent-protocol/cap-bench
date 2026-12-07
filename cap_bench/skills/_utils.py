@@ -41,7 +41,7 @@ async def wait_until_joint_reached(
     Passing a list as joint_name makes it act as a "cross-sim joint-name alias", treating
     success as any one of them reaching the target.
     (e.g. used for the mst110cr vessel, whose joint name differs: "vessel_pin_joint" in
-     pangaea/operasim vs. "dump_joint" in Unity OperaSim-PhysX)
+     the URDF / MuJoCo simulator vs. "dump_joint" in the Unity PhysX simulator)
 
     Returns False immediately if abort (asyncio.Event) is set (interruption from the safety layer).
 

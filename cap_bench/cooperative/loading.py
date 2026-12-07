@@ -10,7 +10,7 @@ Roles: loader=excavator, receiver=carrier. Steps:
       success + load amount reached).
 
 Drawing on irvs loading (DUMP_MOVE: swing -> follow_waypoints -> swing / excavate_and_release),
-cap-pangaea bundles cooperative-arrangement selection + single-machine skills (move/load) via the Coordinator.
+this benchmark bundles cooperative-arrangement selection + single-machine skills (move/load) via the Coordinator.
 """
 
 from __future__ import annotations

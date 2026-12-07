@@ -1,8 +1,8 @@
 """Common base for the CAP Machine Agent.
 
 Rather than using cap-sdk's `MachineAgentClient` directly, we insert one layer
-for operasim:
-- builds the HAL (`Ros2OperasimHal`)
+for construction machine agents:
+- binds the HAL (`MockJointHal` / injected `JointCommandInterface`)
 - holds a dispatch table of skill name -> async function
 - receives a WorkOrder -> runs the skill -> returns ack/progress
 - subclasses define Heartbeat / Manifest
@@ -75,7 +75,7 @@ _COORDINATOR_ACTUATED_SKILLS = frozenset({"construction.load"})
 
 
 class CapConstructionMachineAgent:
-    """Common implementation of the CAP Machine Agent for operasim.
+    """Common implementation of the CAP Machine Agent for the construction benchmark.
 
     Subclasses provide:
     - machine_id, machine_type (CAP enum), joint_names (passed to the HAL)
@@ -88,7 +88,7 @@ class CapConstructionMachineAgent:
     joint_names: list[str] = []
     skills: dict[str, Skill] = {}
     site_agent_id: str = "site-agent-01"
-    hal_profile: str = "cap-pangaea/operasim-ros2"
+    hal_profile: str = "cap-bench/sim-ros2"
     software_version: str = "0.1.0"
 
     def __init__(
@@ -111,23 +111,15 @@ class CapConstructionMachineAgent:
         except Exception:  # noqa: BLE001
             logger.warning("[%s] contract registry unavailable; safety uses defaults", self.machine_id)
             self._registry = None
-        # Build the HAL (a mock can be injected during tests).
-        # Switched via env CAP_HAL_BACKEND={"http"|"ros2"} (default: http).
-        # http is the default to work around macOS DDS limitations (Tahoe + RoboStack).
+        # Build the HAL (a mock or kinematic HAL is injected in offline benchmark runs).
         if hal is None:
-            if self._settings.hal_backend is HalBackend.ROS2:
-                from cap_bench.hal.ros2_operasim_hal import Ros2OperasimHal
-                self._hal: JointCommandInterface = Ros2OperasimHal(
-                    robot_id=self.machine_id,
-                    joint_names=self.joint_names,
-                )
+            if self._settings.hal_backend is HalBackend.MOCK:
+                from cap_bench.hal.mock_hal import MockJointHal
+                self._hal: JointCommandInterface = MockJointHal(self.joint_names)
             else:
-                # default: HTTP HAL (connects to the pangaea/operasim HTTP bridge)
-                from cap_bench.hal.http_operasim_hal import HttpOperasimHal
-                self._hal = HttpOperasimHal(
-                    robot_id=self.machine_id,
-                    joint_names=self.joint_names,
-                    base_url=self._settings.pangaea_url,
+                raise RuntimeError(
+                    f"Live simulator HAL backend '{self._settings.hal_backend.value}' is not bundled in cap-bench; "
+                    "inject a JointCommandInterface (e.g. MockJointHal / KinematicMockHal) or set CAP_HAL_BACKEND=mock."
                 )
         else:
             self._hal = hal
@@ -135,7 +127,7 @@ class CapConstructionMachineAgent:
         self._telemetry: Any = None  # dashboard TelemetrySink (created in run(); streams cognitive reasoning logs)
         # CAP coordination-layer client (created in run() after the client connects). Shared-resource reservation + handshake with other machines.
         self._coord: Any = None
-        # pangaea path-planning oracle is out of scope for the offline benchmark
+        # External path-planning oracle is out of scope for the offline benchmark
         # (scripted machines move in straight lines); the cooperative cycle tolerates None.
         self._plan_oracle = None
         # The currently running skill task (for cancellation)
@@ -314,7 +306,7 @@ class CapConstructionMachineAgent:
             canvas_url=self._settings.dashboard_url,
             # CAP coordination-layer client: used by cognitive for the reservation/handshake tools.
             coord=self._coord,
-            # Path planning is the pangaea oracle only. If disabled/unavailable, plan_path fails; we do not fall back to a local planner.
+            # Path planning uses the external oracle only. If disabled/unavailable, plan_path fails; we do not fall back to a local planner.
             plan_oracle=self._plan_oracle,
         )
 
@@ -424,7 +416,7 @@ def parse_common_args() -> tuple[str, str]:
     parser.add_argument(
         "--robot-id",
         default="",
-        help="Override the operasim machine ID (defaults to the machine-type default if omitted)",
+        help="Override the simulator machine ID (defaults to the machine-type default if omitted)",
     )
     args = parser.parse_args()
     return args.server, args.robot_id

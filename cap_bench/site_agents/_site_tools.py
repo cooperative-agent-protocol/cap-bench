@@ -2,7 +2,7 @@
 
 tool -> CAP action mapping:
 - query_fleet_status / query_world_model : read-only observation (concurrency-safe)
-- plan_path                              : pangaea oracle, for Site/fusion_viz inspection
+- plan_path                              : path-planning oracle, for Site/fusion_viz inspection
 - dispatch_work_order                    : assemble a WorkOrder and servicer.send_to_machine
 - wait_for_progress                      : wait until a recorded ProgressEvent reaches a terminal state
 - finish                                 : end the loop
@@ -182,10 +182,10 @@ async def _query_world(args: dict, ctx: ToolContext) -> ToolResult:  # noqa: ARG
 
 
 async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
-    """Plan a path with pangaea and attach fused-terrain slope information for visualization.
+    """Plan a path with the field runtime oracle and attach fused-terrain slope information for visualization.
 
-    In live verification that treats Unity OperaSim as the real world, pangaea/MuJoCo is not used to judge physical feasibility.
-    The procedure is: (1) finalize a geometric path with pangaea A* -> (2) compute the worst slope of the *entire* finalized
+    In live verification that treats the Unity physics simulator as the real world, MuJoCo is not used to judge physical feasibility.
+    The procedure is: (1) finalize a geometric path with oracle A* -> (2) compute the worst slope of the *entire* finalized
     path from the fused terrain (worst_slope_along) -> (3) surface the path and slope to the WorldModel/fusion_viz.
     """
     site = ctx.extra["site"]
@@ -198,7 +198,7 @@ async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
     oracle = getattr(site, "plan_oracle", None)
 
     # The start prefers the machine's **real tracked pose** (the current position that FusionService ingested from
-    # the real-world operasim/Unity). Planning is only meaningful against the real machine's current position. start_x/y
+    # the physics simulator). Planning is only meaningful against the real machine's current position. start_x/y
     # is an override/alternative start point. Whether the pose is tracked is judged by the has_pose flag, not by "is the
     # coordinate near the origin". In the world frame, near-origin is also a valid position, so the near-zero heuristic
     # misjudges (in a cold-start race, using (0,0) as the start while the pose is not yet obtained would verify/execute a
@@ -241,44 +241,44 @@ async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
         )
         obstacles.extend((float(o["x"]), float(o["y"]), float(o["r"])) for o in terrain_no_go)
 
-    # (1) Finalize the geometric path. If pangaea is absent/cannot solve, do not execute and return a failure.
+    # (1) Finalize the geometric path. If the planning oracle is absent/cannot solve, do not execute and return a failure.
     if oracle is None:
         return ToolResult(content=json.dumps({
-            "error": "pangaea_oracle_unavailable",
-            "detail": "The pangaea plan oracle is unavailable. Check CAP_PANGAEA_PLANNER/CAP_PANGAEA_ORACLE.",
+            "error": "plan_oracle_unavailable",
+            "detail": "The path-planning oracle is unavailable. Check CAP_PLANNER_ORACLE.",
         }, ensure_ascii=False), is_error=True)
     try:
         full = await oracle.plan(start, goal, obstacles or None, machine_id=mid,
                                  footprint_radius=footprint, validate=False)
     except Exception as exc:  # noqa: BLE001
-        logger.exception("[claude-site] pangaea plan failed")
+        logger.exception("[claude-site] path-planning oracle failed")
         return ToolResult(content=json.dumps({
-            "error": "pangaea_plan_exception",
+            "error": "plan_oracle_exception",
             "detail": str(exc),
             "start": [round(start[0], 2), round(start[1], 2)],
             "goal": list(goal),
         }, ensure_ascii=False), is_error=True)
     if not full:
         return ToolResult(content=json.dumps({
-            "error": "pangaea_plan_failed",
-            "detail": "pangaea returned no route. No local planner fallback is used.",
+            "error": "plan_oracle_failed",
+            "detail": "Path-planning oracle returned no route. No local planner fallback is used.",
             "start": [round(start[0], 2), round(start[1], 2)],
             "goal": list(goal),
         }, ensure_ascii=False), is_error=True)
     if not full.get("feasible") or not full.get("collision_free", True):
         return ToolResult(content=json.dumps({
-            "error": "pangaea_plan_infeasible",
-            "detail": "pangaea reported the route as unreachable or not collision-free.",
+            "error": "plan_oracle_infeasible",
+            "detail": "Path-planning oracle reported the route as unreachable or not collision-free.",
             "plan": full,
         }, ensure_ascii=False), is_error=True)
     wps = [(float(p[0]), float(p[1])) for p in full.get("waypoints", [])]
     if len(wps) < 2:
         return ToolResult(content=json.dumps({
-            "error": "pangaea_plan_invalid",
-            "detail": "The pangaea response did not contain valid waypoints.",
+            "error": "plan_oracle_invalid",
+            "detail": "The path-planning oracle response did not contain valid waypoints.",
             "plan": full,
         }, ensure_ascii=False), is_error=True)
-    route = Route(waypoints=wps, plan_id=full.get("plan_id", "pangaea-plan"))
+    route = Route(waypoints=wps, plan_id=full.get("plan_id", "oracle-plan"))
 
     # (2) Worst slope of the *entire* finalized path (along the actual waypoints, not the start->goal straight line).
     worst_slope = terrain.worst_slope_along(route.waypoints) if terrain is not None else 0.0
@@ -290,7 +290,7 @@ async def _plan_path(args: dict, ctx: ToolContext) -> ToolResult:
     if mid and getattr(site, "fusion", None) is not None:
         site.fusion.ingest_plan(mid, route.waypoints, feasible=route.feasible, slope_deg=route.slope_deg)
 
-    out = {"plan_id": route.plan_id, "planner": "pangaea", "method": full.get("method"),
+    out = {"plan_id": route.plan_id, "planner": "oracle", "method": full.get("method"),
            "n_waypoints": len(route.waypoints),
            "start": [round(start[0], 2), round(start[1], 2)], "start_src": start_src,
            "goal": list(goal), "worst_slope_deg": round(worst_slope, 2),
@@ -606,7 +606,7 @@ def build_site_tools(site: Any, *, include_site_plan_path: bool = False) -> list
             "plan_path",
             "Diagnostic-only Site path planning from the machine's tracked world pose to a goal. "
             "Normal Site strategy must not use this to command movement; machines plan their own routes. "
-            "Uses only the pangaea oracle and returns an error if pangaea cannot produce a route.",
+            "Uses only the path-planning oracle and returns an error if the oracle cannot produce a route.",
             {"type": "object", "required": ["goal_x", "goal_y"],
              "properties": {"start_x": {"type": "number",
                                         "description": "Only used when no tracked pose is available."},

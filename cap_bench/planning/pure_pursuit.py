@@ -84,7 +84,7 @@ class PurePursuit:
         tx, ty = _lookahead_target(x, y, path, self.lookahead_m)
         alpha = _norm_angle(math.atan2(ty - y, tx - x) - yaw)
         # Determine the yaw rate directly from the heading error (do not make it depend on translational v).
-        # In operation that treats Unity OperaSim as the real-world side, pure rotation via tracks/cmd_vel holds. While the
+        # In operation that treats the Unity physics simulator as the real-world side, pure rotation via tracks/cmd_vel holds. While the
         # heading is far off, do not leak a forward component near cliff edges or in tight spaces; turn in place to align with
         # the path direction before moving.
         w = max(-self.max_yaw_rate, min(self.max_yaw_rate, self.heading_kp * alpha))

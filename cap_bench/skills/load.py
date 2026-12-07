@@ -2,13 +2,13 @@
 
 Motion: dig (scoop) → hold (lift) → swing (to the carrier's bearing) → release (open bucket) →
 swing back. Joint commands are sent via **`hal.set_position` (→ `/<robot>/<joint>/cmd`)**. The
-OperaSim-PhysX JointPosController subscribes to `/<robot>/<short>/cmd` (e.g. zx200/boom/cmd) on the
+PhysX simulator JointPosController subscribes to `/<robot>/<short>/cmd` (e.g. zx200/boom/cmd) on the
 prefab, so sending via `send_joint_setpoint` (→ `/setpoint`) lands on a topic with zero subscribers
 and the arm freezes (this was the cause of loads being "treated as success without moving"; we use
 the /cmd path, same as dump.py). swing/boom/arm/bucket all confirm tracking via
 wait_until_joint_reached (best-effort). Note: the zx200 prefab's swing joint initially had its twist
 axis Locked and would not move at all (every command was ineffective, always the spawn angle). This
-was fixed on the OperaSim side to Limited+±180° like boom. Swinging takes a few seconds, so the
+was fixed on the physics simulator side to Limited+±180° like boom. Swinging takes a few seconds, so the
 timeout is long.
 
 Since the sim does not have physical soil transfer, the soil volume carried per cycle

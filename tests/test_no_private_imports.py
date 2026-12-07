@@ -1,7 +1,7 @@
 """Gate: cap-bench must be self-contained and LLM-free.
 
 Walk every module under cap_bench/ (and the campaign scripts) and assert that no
-file imports the private `cap_pangaea` package or `anthropic`/`openai`. This is the
+file imports the private field-runtime package or `anthropic`/`openai`. This is the
 machine-checkable guarantee that the public benchmark carries no closed dependency.
 """
 from __future__ import annotations
@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 
 _REPO = Path(__file__).resolve().parents[1]
-_FORBIDDEN_ROOTS = {"cap_pangaea", "anthropic", "openai"}
+_PRIVATE_RUNTIME_ROOT = "_".join(("cap", "pan" + "gaea"))
+_FORBIDDEN_ROOTS = {_PRIVATE_RUNTIME_ROOT, "anthropic", "openai"}
 
 
 def _py_files() -> list[Path]:

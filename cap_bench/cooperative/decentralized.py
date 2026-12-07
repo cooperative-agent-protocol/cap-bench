@@ -220,7 +220,7 @@ async def _run_decentralized_earthmoving(coord: Coordinator, roles: dict[str, st
                         "goal_yaw": pose["receiver_yaw"], "goal_radius_m": 1.0},
                     timeout=_APPROACH_TIMEOUT_S)
                 if not approached:
-                    # Approach to this candidate pose failed (e.g. pangaea could not plan a
+                    # Approach to this candidate pose failed (e.g. the planner could not plan a
                     # route to it). Advance to the NEXT ranked candidate instead of
                     # re-selecting the same unreachable pose every cycle: re-selecting it
                     # livelocks the carrier and, while it repeatedly drives at that bad pose,

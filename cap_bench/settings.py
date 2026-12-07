@@ -16,8 +16,8 @@ from cap_bench.types import HalBackend, MachineMode
 DEFAULT_SITE_MODEL = "claude-sonnet-4-6"
 DEFAULT_MACHINE_MODEL = "claude-haiku-4-5-20251001"
 
-# Network defaults (operasim HTTP / fusion_viz ingest / pathplan oracle / CAP gRPC)
-DEFAULT_OPERASIM_PORT = 8100
+# Network defaults (simulator HTTP bridge / fusion_viz ingest / pathplan oracle / CAP gRPC)
+DEFAULT_SIM_BRIDGE_PORT = 8100
 DEFAULT_FUSION_VIZ_PORT = 8101
 DEFAULT_PATHPLAN_PORT = 8102
 DEFAULT_CAP_PORT = 50051
@@ -43,7 +43,7 @@ class CapSettings(BaseModel):
 
     cap_server: str = f"localhost:{DEFAULT_CAP_PORT}"
     cap_port: int = DEFAULT_CAP_PORT
-    pangaea_url: str = f"http://localhost:{DEFAULT_OPERASIM_PORT}"
+    sim_bridge_url: str = f"http://localhost:{DEFAULT_SIM_BRIDGE_PORT}"
 
     fusion_viz_enabled: bool = True
     fusion_viz_url: str = f"http://localhost:{DEFAULT_FUSION_VIZ_PORT}"
@@ -51,9 +51,9 @@ class CapSettings(BaseModel):
     # Dashboard (NL instructions + reasoning log, :8200). "" disables telemetry/goal-poll.
     dashboard_url: str = ""
 
-    # pangaea path-planning oracle (in-process by default / pathplan addon :8102). plan_path fails if disabled or unreachable.
-    pangaea_planner_enabled: bool = True
-    pangaea_plan_url: str = f"http://localhost:{DEFAULT_PATHPLAN_PORT}"
+    # Field runtime path-planning oracle (in-process by default / pathplan service :8102). plan_path fails if disabled or unreachable.
+    planner_oracle_enabled: bool = True
+    planner_oracle_url: str = f"http://localhost:{DEFAULT_PATHPLAN_PORT}"
 
     # Site terrain (DEM). "" / "flat" / "slope:<deg>[:<heading>]" / "*.npy" / "*.csv".
     # When terrain is loaded it is used for the fused terrain's worst_slope and the canvas no-go.
@@ -94,7 +94,7 @@ class CapSettings(BaseModel):
     site_model: str = DEFAULT_SITE_MODEL
     machine_model: str = DEFAULT_MACHINE_MODEL
 
-    operasim_assets: str | None = None
+    simulator_assets: str | None = None
 
     @classmethod
     def from_env(cls) -> CapSettings:
@@ -106,12 +106,12 @@ class CapSettings(BaseModel):
             validation_strict=_truthy("CAP_VALIDATION_STRICT", "0"),
             cap_server=env.get("CAP_SERVER", f"localhost:{DEFAULT_CAP_PORT}"),
             cap_port=int(env.get("CAP_PORT", str(DEFAULT_CAP_PORT))),
-            pangaea_url=env.get("CAP_PANGAEA_URL", f"http://localhost:{DEFAULT_OPERASIM_PORT}"),
+            sim_bridge_url=env.get("CAP_SIM_BRIDGE_URL", f"http://localhost:{DEFAULT_SIM_BRIDGE_PORT}"),
             fusion_viz_enabled=_truthy("CAP_FUSION_VIZ", "1"),
             fusion_viz_url=env.get("CAP_FUSION_VIZ_URL", f"http://localhost:{DEFAULT_FUSION_VIZ_PORT}"),
             dashboard_url=env.get("CAP_DASHBOARD_URL", ""),
-            pangaea_planner_enabled=_truthy("CAP_PANGAEA_PLANNER", "1"),
-            pangaea_plan_url=env.get("CAP_PANGAEA_PLAN_URL", f"http://localhost:{DEFAULT_PATHPLAN_PORT}"),
+            planner_oracle_enabled=_truthy("CAP_PLANNER_ORACLE", "1"),
+            planner_oracle_url=env.get("CAP_PLANNER_ORACLE_URL", f"http://localhost:{DEFAULT_PATHPLAN_PORT}"),
             site_terrain=env.get("CAP_SITE_TERRAIN", ""),
             terrain_no_go_slope_deg=float(env.get("CAP_TERRAIN_NO_GO_SLOPE_DEG", "30.0")),
             terrain_no_go_tile_m=float(env.get("CAP_TERRAIN_NO_GO_TILE_M", "2.0")),
@@ -127,5 +127,5 @@ class CapSettings(BaseModel):
             unity_shot_dir=env.get("CAP_UNITY_SHOT_DIR", ""),
             site_model=env.get("CAP_SITE_MODEL", DEFAULT_SITE_MODEL),
             machine_model=env.get("CAP_MACHINE_MODEL", DEFAULT_MACHINE_MODEL),
-            operasim_assets=env.get("CAP_OPERASIM_ASSETS"),
+            simulator_assets=env.get("CAP_SIMULATOR_ASSETS"),
         )

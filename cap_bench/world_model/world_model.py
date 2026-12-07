@@ -1,7 +1,7 @@
 """Authoritative WorldModel + sensor fusion.
 
 Owned (one instance) by the Site Agent. Integrates each machine's pose (obtained from
-operasim via the HAL), planned paths, and synthesized point clouds, and via `to_viz_dict()`
+the physics simulator via the HAL), planned paths, and synthesized point clouds, and via `to_viz_dict()`
 generates the JSON contract sent to fusion_viz(:8101).
 terrain/obstacle integration (ingest_observation) is the seam corresponding to the CAP WorldDelta.
 
@@ -40,7 +40,7 @@ class FleetMemberState:
     selected_goal_xy: tuple[float, float] | None = None  # center point of the final stop/work pose chosen by the Machine
     requested_goal_xy: tuple[float, float] | None = None  # semantic target center indicated by the Site/WorkOrder
     goal_zone_id: str = ""              # corresponding work-area id (if any)
-    path_feasible: bool | None = None   # pangaea MuJoCo dynamic feasibility (None=not verified)
+    path_feasible: bool | None = None   # MuJoCo dynamic feasibility (None=not verified)
     path_slope_deg: float | None = None  # worst slope along the path
     cloud: list[tuple[float, float, float]] = field(default_factory=list)  # synthesized point cloud (x,y,z)
     payload_m3: float = 0.0             # current load (logical soil volume of the excavate<->dump cycle)

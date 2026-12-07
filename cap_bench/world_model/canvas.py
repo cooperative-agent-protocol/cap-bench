@@ -8,9 +8,9 @@ Design (operator-autonomous path planning):
   "Hold one shared compute substrate for path planning across the whole fleet" = this canvas
   is the single shared substrate.
 - **Each operator (Machine cognitive)** fetches this canvas via `fetch_canvas` and plans/drives
-  an avoidance path from its current position to its goal using the pangaea oracle.
+  an avoidance path from its current position to its goal using the path-planning oracle.
   "Triggering and execution are per-machine" = each machine triggers planning and drives, and
-  replans with pangaea if it gets stuck.
+  replans with the oracle if it gets stuck.
 
 The dashboard is used as a plain relay (POST /canvas overwrites the stored value, GET /canvas
 returns the latest), so no new server/dependency is needed (consistent with the existing
@@ -31,7 +31,7 @@ PLAN_PROGRESS_PREFIX = "CAP_PLAN_ROUTE "
 # Obstacle radius [m] used to avoid other machines during path planning (circular approximation
 # of the real chassis footprint + margin). zx200/zx120 are larger because of tracks + slewing
 # body (real circumscribed ~4.9m); carriers are a bit smaller. Used as the no-go radius passed
-# to pangaea. The loader is also **avoided as a normal obstacle** even when approaching for
+# to the path planner. The loader is also **avoided as a normal obstacle** even when approaching for
 # loading (cognitive.plan_path; the loader-exclusion was removed because it caused pass-through
 # collisions). The loader radius is widened toward its real circumscribed size so that even when
 # pure-pursuit control cuts inward at a near-loader waypoint, there is enough margin not to touch
