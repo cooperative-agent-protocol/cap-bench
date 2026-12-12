@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 CAP Authors
+
+name: English Hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  english-hygiene:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify zero CJK characters across all tracked files
+        run: |
+          python3 - << 'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          cjk = re.compile(r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          bad = []
+          for rel in tracked:
+              p = Path(rel)
+              if not p.is_file():
+                  continue
+              try:
+                  text = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if cjk.search(line):
+                      bad.append(f"{rel}:{lineno}")
+                      break
+          if bad:
+              sys.exit(f"Non-English CJK characters found in tracked files: {bad}")
+          print(f"English hygiene check passed ({len(tracked)} tracked files verified).")
+          PY
